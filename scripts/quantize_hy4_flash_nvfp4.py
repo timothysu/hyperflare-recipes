@@ -169,16 +169,19 @@ the rank shows d[v] equals the true shortest-path distance upon completion.
 class ShardedSafetensorsReader:
     """Lazy reader over a sharded (or single-file) safetensors checkpoint."""
 
-    def __init__(self, checkpoint_dir: Path):
+    def __init__(self, checkpoint_dir: Path, *, weight_map: dict[str, str] | None = None):
         self.root = checkpoint_dir
-        index_path = checkpoint_dir / "model.safetensors.index.json"
-        if index_path.is_file():
-            self.weight_map: dict[str, str] = json.loads(index_path.read_text())["weight_map"]
-        elif (checkpoint_dir / "model.safetensors").is_file():
-            with safe_open(str(checkpoint_dir / "model.safetensors"), framework="pt", device="cpu") as h:
-                self.weight_map = {k: "model.safetensors" for k in h.keys()}
+        if weight_map is not None:
+            self.weight_map = dict(weight_map)
         else:
-            raise FileNotFoundError(f"No safetensors index or model.safetensors in {checkpoint_dir}")
+            index_path = checkpoint_dir / "model.safetensors.index.json"
+            if index_path.is_file():
+                self.weight_map = json.loads(index_path.read_text())["weight_map"]
+            elif (checkpoint_dir / "model.safetensors").is_file():
+                with safe_open(str(checkpoint_dir / "model.safetensors"), framework="pt", device="cpu") as h:
+                    self.weight_map = {k: "model.safetensors" for k in h.keys()}
+            else:
+                raise FileNotFoundError(f"No safetensors index or model.safetensors in {checkpoint_dir}")
         self._handles: dict[str, object] = {}
 
     def _open(self, shard: str):
@@ -219,6 +222,9 @@ class ShardedSafetensorsReader:
         start, end = meta["data_offsets"]
         return path, meta["dtype"], list(meta["shape"]), 8 + hlen + start, end - start
 
+    def tensor_shape(self, name: str) -> tuple[int, ...]:
+        return tuple(self.raw_tensor_info(name)[2])
+
     def close(self) -> None:
         self._handles.clear()
 
@@ -253,7 +259,15 @@ class HfRangeSafetensorsReader:
     ):
         self.repo_id = repo_id
         self.revision = revision
-        self.token = token or os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+        resolved_token = token or os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+        if not resolved_token:
+            try:
+                from huggingface_hub import get_token as _hf_get_token
+
+                resolved_token = _hf_get_token()
+            except Exception:
+                resolved_token = None
+        self.token = resolved_token
         self.workers = max(1, workers)
         self._owns_meta_dir = metadata_dir is None
         self.root = Path(tempfile.mkdtemp(prefix="hy4_hf_meta_")) if metadata_dir is None else metadata_dir
@@ -329,7 +343,7 @@ class HfRangeSafetensorsReader:
         byte_range: tuple[int, int] | None = None,
         allow_short: bool = False,
         retries: int = 6,
-        timeout: float = 120.0,
+        timeout: float | tuple[float, float] = (15.0, 30.0),
     ) -> bytes:
         hdrs = dict(self._headers)
         if byte_range is not None:
@@ -396,6 +410,13 @@ class HfRangeSafetensorsReader:
                         return r.read()
             except Exception as exc:
                 last_err = exc
+                stale = getattr(self._local, "session", None)
+                if stale:
+                    try:
+                        stale.close()
+                    except Exception:
+                        pass
+                    self._local.session = None
                 if attempt + 1 < retries:
                     time.sleep(min(2.0 ** attempt, 20.0))
         raise RuntimeError(f"Failed to fetch {url} after {retries} retries: {last_err}") from last_err
@@ -544,6 +565,9 @@ class HfRangeSafetensorsReader:
         if shard not in self._temp_files:
             self.materialize_temp_shard(name)
         return self._temp_files[shard], st_dtype, shape, base_off, nbytes
+
+    def tensor_shape(self, name: str) -> tuple[int, ...]:
+        return tuple(self._tensor_meta[name][2])
 
     def close(self) -> None:
         for path in list(self._temp_files.values()):
@@ -932,6 +956,11 @@ def quantize_nvfp4_gptq_batched(
     base_damp: float = 0.01,
     min_gptq_count: int = 256,
     blocksize: int = 128,
+    h_pool: torch.Tensor | None = None,
+    h_pool_shrink: float = 0.0,
+    h_diag_shrink: float = 0.0,
+    block_actorder: bool = False,
+    reselect_scales: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Batched Block-16 GPTQ + Four-Over-Six NVFP4 quantization for ``[B, N, K]`` experts.
 
@@ -957,23 +986,44 @@ def quantize_nvfp4_gptq_batched(
     ok_indices: list[int] = []
     hinv_list: list[torch.Tensor] = []
     hdiag_list: list[torch.Tensor] = []
+    bperm_list: list[torch.Tensor] = []
+    cperm_list: list[torch.Tensor] = []
     idx_k = torch.arange(k, device=device)
+    num_groups = k // 16
+    group_offs = torch.arange(16, device=device)
 
     for bi in range(bsz):
         c = int(cnt_list[bi])
         if c < min_gptq_count:
             h_d = (torch.diagonal(hessians[bi]) / max(c, 1)).float() if c > 0 else None
+            if h_d is None and h_pool is not None and h_pool_shrink > 0.0:
+                h_d = torch.diagonal(h_pool).float()
             packed_out[bi], scales_out[bi] = quantize_nvfp4_mse_block16(
                 weights[bi], gs2[bi], h_d, mse_factors
             )
             continue
         Hf = (hessians[bi] / float(c)).float().clone()
+        if h_pool is not None and h_pool_shrink > 0.0:
+            lam = (h_pool_shrink * float(k)) / (float(c) + h_pool_shrink * float(k))
+            Hf.mul_(1.0 - lam).add_(h_pool, alpha=lam)
+        if h_diag_shrink > 0.0:
+            lam_d = (h_diag_shrink * float(k)) / (float(c) + h_diag_shrink * float(k))
+            d_only = torch.diagonal(Hf).clone()
+            Hf.mul_(1.0 - lam_d)
+            Hf[idx_k, idx_k] += lam_d * d_only
         diag = torch.diagonal(Hf).clone()
         dead = diag <= 0
         if dead.any():
             Hf[dead, dead] = 1.0
             W[bi, :, dead] = 0.0
-        mean_d = diag[~dead].mean().clamp_min(1e-8) if (~dead).any() else torch.tensor(1.0, device=device)
+        if block_actorder:
+            blk_energy = diag.view(num_groups, 16).sum(dim=-1)
+            bperm = torch.argsort(blk_energy, descending=True)
+            cperm = (bperm[:, None] * 16 + group_offs[None, :]).reshape(-1)
+            Hf = Hf.index_select(0, cperm).index_select(1, cperm)
+            diag = diag.index_select(0, cperm)
+            W[bi] = W[bi].index_select(1, cperm)
+        mean_d = diag[diag > 0].mean().clamp_min(1e-8) if (diag > 0).any() else torch.tensor(1.0, device=device)
         damp_ratio = max(base_damp, min(0.25, 0.05 * (k / max(float(c), 1.0))))
         Hf[idx_k, idx_k] += damp_ratio * mean_d
         try:
@@ -988,6 +1038,9 @@ def quantize_nvfp4_gptq_batched(
         ok_indices.append(bi)
         hinv_list.append(Hinv)
         hdiag_list.append(diag.clamp_min(1e-12))
+        if block_actorder:
+            bperm_list.append(bperm)
+            cperm_list.append(cperm)
 
     if not ok_indices:
         return packed_out, scales_out
@@ -1021,17 +1074,47 @@ def quantize_nvfp4_gptq_batched(
             best_err = torch.full((bok, n), float("inf"), dtype=torch.float32, device=device)
             best_s_fp8 = torch.zeros((bok, n), dtype=torch.float8_e4m3fn, device=device)
             zero_mask = b_amax == 0.0
-            for fac in mse_factors:
-                c_fp8 = (base_s * fac).clamp(0.0, FP8_E4M3_MAX).to(torch.float8_e4m3fn)
+            if reselect_scales:
+                # Minimize the exact intra-group GPTQ quadratic objective sum_c ((w_c - q_c) / Hinv_cc)^2
+                # across all candidate factors simultaneously in one vectorized [F, Bok, N, 16] pass.
+                Hinv_grp = Hinv_blk[:, g0:g1, g0:g1]  # [Bok, 16, 16]
+                fac_t = torch.tensor(mse_factors, dtype=torch.float32, device=device)[:, None, None]  # [F, 1, 1]
+                n_fac = len(mse_factors)
+                c_fp8 = (base_s.unsqueeze(0) * fac_t).clamp(0.0, FP8_E4M3_MAX).to(torch.float8_e4m3fn)  # [F, Bok, N]
                 c_f32 = c_fp8.float()
-                eff = c_f32 * gs2_b[:, None]
-                inv_e = torch.where(eff > 0.0, eff.reciprocal(), torch.zeros_like(eff))
-                _, dq = _quantize_e2m1_rtne(sub * inv_e.unsqueeze(-1))
-                err = ((sub - dq * eff.unsqueeze(-1)).square() * sub_h).sum(dim=-1)
-                err = torch.where(zero_mask & (c_f32 > min_fp8), torch.full_like(err, float("inf")), err)
-                imp = err < best_err
-                best_err = torch.where(imp, err, best_err)
-                best_s_fp8 = torch.where(imp, c_fp8, best_s_fp8)
+                eff_all = c_f32 * gs2_b[None, :, None]
+                inv_all = torch.where(eff_all > 0.0, eff_all.reciprocal(), torch.zeros_like(eff_all))
+                w_trial = sub.unsqueeze(0).expand(n_fac, -1, -1, -1).clone()  # [F, Bok, N, 16]
+                err_quad = torch.zeros((n_fac, bok, n), dtype=torch.float32, device=device)
+                for c in range(16):
+                    w_c = w_trial[:, :, :, c]  # [F, Bok, N]
+                    _, dq_c = _quantize_e2m1_rtne(w_c * inv_all)
+                    d_inv_c = Hinv_grp[:, c, c][None, :, None]  # [1, Bok, 1]
+                    err_c = (w_c - dq_c * eff_all) / d_inv_c
+                    err_quad.add_(err_c.square())
+                    if c + 1 < 16:
+                        w_trial[:, :, :, c + 1 :].sub_(
+                            err_c.unsqueeze(-1) * Hinv_grp[:, c, c + 1 :][None, :, None, :]
+                        )
+                err_quad = torch.where(
+                    zero_mask.unsqueeze(0) & (c_f32 > min_fp8),
+                    torch.full_like(err_quad, float("inf")),
+                    err_quad,
+                )
+                best_f = err_quad.argmin(dim=0)  # [Bok, N]
+                best_s_fp8 = c_fp8.gather(0, best_f.unsqueeze(0)).squeeze(0)
+            else:
+                for fac in mse_factors:
+                    c_fp8 = (base_s * fac).clamp(0.0, FP8_E4M3_MAX).to(torch.float8_e4m3fn)
+                    c_f32 = c_fp8.float()
+                    eff = c_f32 * gs2_b[:, None]
+                    inv_e = torch.where(eff > 0.0, eff.reciprocal(), torch.zeros_like(eff))
+                    _, dq = _quantize_e2m1_rtne(sub * inv_e.unsqueeze(-1))
+                    err = ((sub - dq * eff.unsqueeze(-1)).square() * sub_h).sum(dim=-1)
+                    err = torch.where(zero_mask & (c_f32 > min_fp8), torch.full_like(err, float("inf")), err)
+                    imp = err < best_err
+                    best_err = torch.where(imp, err, best_err)
+                    best_s_fp8 = torch.where(imp, c_fp8, best_s_fp8)
 
             scales_b[:, :, grp_idx] = best_s_fp8
             eff = best_s_fp8.float() * gs2_b[:, None]  # [Bok, N]
@@ -1053,6 +1136,13 @@ def quantize_nvfp4_gptq_batched(
 
         if b1 < k:
             Wb[:, :, b1:].baddbmm_(Err_blk, Hinv_b[:, b0:b1, b1:], beta=1.0, alpha=-1.0)
+
+    if block_actorder:
+        for j in range(bok):
+            inv_c = torch.argsort(cperm_list[j])
+            inv_b = torch.argsort(bperm_list[j])
+            codes_b[j] = codes_b[j].index_select(1, inv_c)
+            scales_b[j] = scales_b[j].index_select(1, inv_b)
 
     packed_out[ok_idx_t] = pack_e2m1_nibbles(codes_b)
     scales_out[ok_idx_t] = scales_b
@@ -1405,9 +1495,12 @@ def _forward_decoder_layer(
     *,
     engram_gathered: torch.Tensor | None = None,
     engram_mask: torch.Tensor | None = None,
+    engram_already_quantized: bool = False,
+    valid_mask: torch.Tensor | None = None,
     stats: ExpertCalibStats | None = None,
     quantized_experts: dict[str, torch.Tensor] | None = None,
     dequantize_mxfp8_linears: bool = False,
+    capture_routed_in: list[tuple[torch.Tensor, torch.Tensor]] | None = None,
 ) -> torch.Tensor:
     """Exact single-layer Hy4-flash forward (BF16 or simulated-quantized)."""
     bsz, seqlen, hc_mult, hidden_size = hidden_streams.shape
@@ -1423,7 +1516,7 @@ def _forward_decoder_layer(
     if info["has_engram"] and engram_gathered is not None:
         ep = f"{p}.engram_layer"
         emb = engram_gathered.to(device=device, dtype=hidden_streams.dtype)
-        if text_cfg.get("engram_fp8_embedding", True) and not dequantize_mxfp8_linears:
+        if text_cfg.get("engram_fp8_embedding", True) and not dequantize_mxfp8_linears and not engram_already_quantized:
             emb = _fp8_round_trip(emb)
         num_hash_heads = emb.shape[2]
         emb = torch.stack(
@@ -1581,8 +1674,17 @@ def _forward_decoder_layer(
         topk_w = topk_w * float(text_cfg["routed_scaling_factor"])
 
         routed_in = F.linear(flat_x, linear_w(f"{mp}.routed_expert_down_proj"))
+        valid_flat = valid_mask.to(device=device, dtype=torch.bool).reshape(-1) if valid_mask is not None else None
         if stats is not None:
-            stats.global_x1_amax = max(stats.global_x1_amax, float(routed_in.abs().amax().item()))
+            if valid_flat is None:
+                stats.global_x1_amax = max(stats.global_x1_amax, float(routed_in.abs().amax().item()))
+            elif valid_flat.any():
+                stats.global_x1_amax = max(stats.global_x1_amax, float(routed_in[valid_flat].abs().amax().item()))
+        if capture_routed_in is not None:
+            if valid_flat is None:
+                capture_routed_in.append((routed_in.detach().cpu(), topk_idx.to(torch.int16).cpu()))
+            elif valid_flat.any():
+                capture_routed_in.append((routed_in[valid_flat].detach().cpu(), topk_idx[valid_flat].to(torch.int16).cpu()))
 
         num_experts = int(text_cfg["n_routed_experts"])
         swiglu_limit = float(text_cfg.get("swiglu_limit", 10.0))
@@ -1610,13 +1712,17 @@ def _forward_decoder_layer(
             toks = sorted_tok[s0:s1]
             wts = sorted_wt[s0:s1]
             xe = routed_in[toks]  # [c, 1536]
+            valid_e = valid_flat[toks] if valid_flat is not None else None
             if stats is not None:
-                xf = xe.float()
-                stats.x1_amax[e] = torch.maximum(stats.x1_amax[e], xf.abs().amax())
-                stats.x1_sq_sum[e] += xf.square().sum(dim=0, dtype=torch.float64)
-                if stats.H1 is not None:
-                    stats.H1[e].addmm_(xf.T, xf)
-                stats.counts[e] += c
+                xe_stat = xe if valid_e is None else xe[valid_e]
+                c_stat = xe_stat.shape[0]
+                if c_stat > 0:
+                    xf = xe_stat.float()
+                    stats.x1_amax[e] = torch.maximum(stats.x1_amax[e], xf.abs().amax())
+                    stats.x1_sq_sum[e] += xf.square().sum(dim=0, dtype=torch.float64)
+                    if stats.H1 is not None:
+                        stats.H1[e].addmm_(xf.T, xf)
+                    stats.counts[e] += c_stat
 
             if quantized_experts is not None:
                 if "deq_gate" in quantized_experts:
@@ -1652,15 +1758,17 @@ def _forward_decoder_layer(
                 up = up.clamp(min=-swiglu_limit, max=swiglu_limit)
             inter = F.silu(gate) * up
             if stats is not None:
-                inf = inter.float()
-                amax2 = inf.abs().amax()
-                stats.x2_amax[e] = torch.maximum(stats.x2_amax[e], amax2)
-                stats.x2_sq_sum[e] += inf.square().sum(dim=0, dtype=torch.float64)
-                if stats.H2 is not None:
-                    stats.H2[e].addmm_(inf.T, inf)
-                stats.global_x2_amax = max(stats.global_x2_amax, float(amax2.item()))
+                inter_stat = inter if valid_e is None else inter[valid_e]
+                if inter_stat.shape[0] > 0:
+                    inf = inter_stat.float()
+                    amax2 = inf.abs().amax()
+                    stats.x2_amax[e] = torch.maximum(stats.x2_amax[e], amax2)
+                    stats.x2_sq_sum[e] += inf.square().sum(dim=0, dtype=torch.float64)
+                    if stats.H2 is not None:
+                        stats.H2[e].addmm_(inf.T, inf)
+                    stats.global_x2_amax = max(stats.global_x2_amax, float(amax2.item()))
 
-            out_e = F.linear(inter, wd) * wts.to(inter.dtype).unsqueeze(-1)
+            out_e = F.linear(inter, wd) * wts.unsqueeze(-1)
             routed_acc.index_add_(0, toks, out_e.to(routed_acc.dtype))
 
         routed_out = F.linear(routed_acc, linear_w(f"{mp}.routed_expert_up_proj"))
@@ -1732,6 +1840,63 @@ def build_calibration_tokens(
             if len(stream) >= total_needed:
                 break
     return torch.tensor(stream[:total_needed], dtype=torch.int64).view(num_samples, seq_len)
+
+
+def build_calibration_buckets(
+    input_dir: Path,
+    num_samples: int,
+    seq_len: int,
+    *,
+    pad_id: int,
+    calib_file: Path | None = None,
+    seed: int = 42,
+) -> list[tuple[torch.Tensor, torch.Tensor]]:
+    """Return length-bucketed ``[(ids [N_b, S_b], valid_mask [N_b, S_b]), ...]`` calibration tensors.
+
+    When ``calib_file`` is a ``.jsonl`` file containing pre-tokenized ``{"input_ids": [...]}``
+    conversations, preserves exact per-document boundaries (BOS, chat template, no cross-document
+    concatenation), pads each sequence on the right with ``pad_id``, and marks real tokens in
+    ``valid_mask`` so padded positions never contribute to activation statistics or Hessians.
+    Otherwise falls back to ``build_calibration_tokens`` with an all-true mask.
+    """
+    if calib_file is not None and calib_file.suffix == ".jsonl":
+        lines = [ln.strip() for ln in calib_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        if lines:
+            first = json.loads(lines[0])
+            if isinstance(first, dict) and isinstance(first.get("input_ids"), list):
+                grouped: dict[int, list[list[int]]] = defaultdict(list)
+                for ln in lines:
+                    obj = json.loads(ln)
+                    ids_list = [int(t) for t in obj["input_ids"]]
+                    if not ids_list:
+                        continue
+                    ids_list = ids_list[:4096]
+                    if len(ids_list) <= 1024:
+                        bkt = 1024
+                    elif len(ids_list) <= 2048:
+                        bkt = 2048
+                    else:
+                        bkt = 4096
+                    grouped[bkt].append(ids_list)
+                if not grouped:
+                    raise ValueError(f"Pre-tokenized calibration file {calib_file} contains no non-empty input_ids")
+                buckets: list[tuple[torch.Tensor, torch.Tensor]] = []
+                for bkt in sorted(grouped.keys()):
+                    seqs = grouped[bkt]
+                    max_l = max(len(s) for s in seqs)
+                    # Round bucket sequence length up to a multiple of 64 (and >= 64) for clean alignment.
+                    padded_l = min(bkt, max(64, ((max_l + 63) // 64) * 64))
+                    ids_t = torch.full((len(seqs), padded_l), pad_id, dtype=torch.int64)
+                    mask_t = torch.zeros((len(seqs), padded_l), dtype=torch.bool)
+                    for i, s in enumerate(seqs):
+                        ll = min(len(s), padded_l)
+                        ids_t[i, :ll] = torch.tensor(s[:ll], dtype=torch.int64)
+                        mask_t[i, :ll] = True
+                    buckets.append((ids_t, mask_t))
+                return buckets
+
+    ids = build_calibration_tokens(input_dir, num_samples, seq_len, calib_file=calib_file, seed=seed)
+    return [(ids, torch.ones_like(ids, dtype=torch.bool))]
 
 
 # ---------------------------------------------------------------------------
@@ -2046,7 +2211,12 @@ def repack_engram_nvfp4(
 # ---------------------------------------------------------------------------
 
 
-def _is_mxfp8_linear(name: str, *, dense_policy: str = "selective") -> bool:
+def _is_mxfp8_linear(
+    name: str,
+    *,
+    dense_policy: str = "selective",
+    indexed_layers: set[int] | frozenset[int] | None = None,
+) -> bool:
     if not name.endswith(".weight"):
         return False
     prefix = name[:-7]
@@ -2064,8 +2234,38 @@ def _is_mxfp8_linear(name: str, *, dense_policy: str = "selective") -> bool:
         ):
             return True
         return False
+    if dense_policy == "compact-1m":
+        # Compact 1M-KV dense policy: retain attention input/KV projections (q_a_proj,
+        # kv_a_proj_with_mqa, kv_b_proj), latent MoE projections (routed_expert_{down,up}_proj),
+        # sparse-indexed-layer o_proj, DFly2, and vision weights in BF16; quantize q_b_proj,
+        # linear_gate, sliding-window o_proj, shared_experts, layer-0 dense FFN, and Engram
+        # key/value projections to MXFP8. Pair with --online-mxfp8-scope draft-head.
+        if prefix.startswith("model.layers."):
+            layer_idx = int(prefix.split(".")[2])
+            if any(prefix.endswith(f".self_attn.{proj}") for proj in ("q_b_proj", "linear_gate")):
+                return True
+            if prefix.endswith(".self_attn.o_proj"):
+                return indexed_layers is None or layer_idx not in indexed_layers
+            if prefix.startswith("model.layers.0.mlp.") and any(
+                prefix.endswith(f".{proj}") for proj in ("gate_proj", "up_proj", "down_proj")
+            ):
+                return True
+            if any(
+                prefix.endswith(suffix)
+                for suffix in (
+                    ".mlp.shared_experts.gate_proj",
+                    ".mlp.shared_experts.up_proj",
+                    ".mlp.shared_experts.down_proj",
+                )
+            ):
+                return True
+            if ".engram_layer." in prefix and (
+                prefix.endswith(".value_proj") or ".key_projs." in prefix
+            ):
+                return True
+        return False
     if dense_policy != "all":
-        raise ValueError(f"Unsupported dense_policy {dense_policy!r}; expected 'selective' or 'all'")
+        raise ValueError(f"Unsupported dense_policy {dense_policy!r}; expected 'selective', 'compact-1m', or 'all'")
     # Full 'all' policy: all backbone + DFly2 dense linears in MXFP8.
     if any(
         prefix.endswith(f".self_attn.{proj}")
@@ -2106,11 +2306,13 @@ def _reuse_engram_table(
     writer: ShardedSafetensorsWriter,
     layer_idx: int,
     *,
+    engram_format: str = "fp8",
     expected_shape: tuple[int, ...] | None = None,
-) -> tuple[int, int]:
-    """Hardlink (or copy) a previously quantized FP8_E4M3_E8M0 Engram shard into output_dir."""
+) -> tuple[int, int, float | None]:
+    """Hardlink (or copy) a previously quantized FP8 or NVFP4 Engram shard into output_dir."""
     dst_weight = f"model.layers.{layer_idx}.engram_layer.multi_head_embedding.weight"
     dst_scale = f"model.layers.{layer_idx}.engram_layer.multi_head_embedding.scale"
+    dst_gs = f"model.layers.{layer_idx}.engram_layer.multi_head_embedding.weight_scale_2"
     w_path, w_dtype, w_shape, _, w_nbytes = reuse_reader.raw_tensor_info(dst_weight)
     s_path, s_dtype, s_shape, _, s_nbytes = reuse_reader.raw_tensor_info(dst_scale)
     if w_path != s_path:
@@ -2119,22 +2321,55 @@ def _reuse_engram_table(
         hlen = struct.unpack("<Q", fh.read(8))[0]
         shard_header = json.loads(fh.read(hlen))
     shard_tensors = {k for k in shard_header.keys() if k != "__metadata__"}
-    expected_tensors = {dst_weight, dst_scale}
-    if shard_tensors != expected_tensors:
-        raise ValueError(
-            f"Reused Engram shard {w_path.name} must contain only {sorted(expected_tensors)}, "
-            f"got {sorted(shard_tensors)}"
-        )
-    if w_dtype != "F8_E4M3" or s_dtype != "F8_E8M0" or w_shape[0] != s_shape[0] or w_shape[1] != s_shape[1] * 32:
-        raise ValueError(
-            f"Incompatible reused Engram table for layer {layer_idx}: "
-            f"weight=({w_dtype}, {w_shape}), scale=({s_dtype}, {s_shape})"
-        )
-    if expected_shape is not None and tuple(w_shape) != tuple(expected_shape):
-        raise ValueError(
-            f"Reused Engram table shape mismatch for layer {layer_idx}: "
-            f"reused {tuple(w_shape)} != source {tuple(expected_shape)}"
-        )
+
+    global_scale: float | None = None
+    entries = {dst_weight: w_nbytes, dst_scale: s_nbytes}
+    if engram_format == "nvfp4":
+        gs_path, gs_dtype, gs_shape, _, gs_nbytes = reuse_reader.raw_tensor_info(dst_gs)
+        if gs_path != w_path:
+            raise ValueError(f"Expected {dst_gs} in the same shard as {dst_weight}")
+        expected_tensors = {dst_weight, dst_scale, dst_gs}
+        if shard_tensors != expected_tensors:
+            raise ValueError(
+                f"Reused NVFP4 Engram shard {w_path.name} must contain only {sorted(expected_tensors)}, "
+                f"got {sorted(shard_tensors)}"
+            )
+        if (
+            w_dtype != "U8"
+            or s_dtype != "F8_E4M3"
+            or gs_dtype != "F32"
+            or w_shape[0] != s_shape[0]
+            or w_shape[1] * 2 != s_shape[1] * 16
+        ):
+            raise ValueError(
+                f"Incompatible reused NVFP4 Engram table for layer {layer_idx}: "
+                f"weight=({w_dtype}, {w_shape}), scale=({s_dtype}, {s_shape}), gs=({gs_dtype}, {gs_shape})"
+            )
+        if expected_shape is not None and (w_shape[0], w_shape[1] * 2) != tuple(expected_shape):
+            raise ValueError(
+                f"Reused NVFP4 Engram table shape mismatch for layer {layer_idx}: "
+                f"reused {(w_shape[0], w_shape[1] * 2)} != source {tuple(expected_shape)}"
+            )
+        global_scale = float(reuse_reader.get_tensor(dst_gs, device="cpu").float().item())
+        entries[dst_gs] = gs_nbytes
+    else:
+        expected_tensors = {dst_weight, dst_scale}
+        if shard_tensors != expected_tensors:
+            raise ValueError(
+                f"Reused Engram shard {w_path.name} must contain only {sorted(expected_tensors)}, "
+                f"got {sorted(shard_tensors)}"
+            )
+        if w_dtype != "F8_E4M3" or s_dtype != "F8_E8M0" or w_shape[0] != s_shape[0] or w_shape[1] != s_shape[1] * 32:
+            raise ValueError(
+                f"Incompatible reused Engram table for layer {layer_idx}: "
+                f"weight=({w_dtype}, {w_shape}), scale=({s_dtype}, {s_shape})"
+            )
+        if expected_shape is not None and tuple(w_shape) != tuple(expected_shape):
+            raise ValueError(
+                f"Reused Engram table shape mismatch for layer {layer_idx}: "
+                f"reused {tuple(w_shape)} != source {tuple(expected_shape)}"
+            )
+
     idx = len(writer.shard_files) + 1
     shard_name = f"shard-{idx:05d}.safetensors"
     dst_path = writer.output_dir / shard_name
@@ -2144,15 +2379,15 @@ def _reuse_engram_table(
         os.link(w_path, dst_path)
     except OSError:
         shutil.copy2(w_path, dst_path)
-    writer.register_external_shard(shard_name, {dst_weight: w_nbytes, dst_scale: s_nbytes})
-    return w_nbytes, s_nbytes
+    writer.register_external_shard(shard_name, entries)
+    return w_nbytes, s_nbytes, global_scale
 
 
 def _load_quantized_engram_rows(
     *,
     layer_idx: int,
     row_ids: torch.Tensor,
-    bf16_rows: torch.Tensor,
+    bf16_rows: torch.Tensor | None,
     engram_format: str,
     global_scale: float | None,
     reuse_reader: ShardedSafetensorsReader | None,
@@ -2160,18 +2395,21 @@ def _load_quantized_engram_rows(
 ) -> torch.Tensor:
     """Return dequantized Engram rows matching the exact table shipped in the output checkpoint."""
     if reuse_reader is not None:
-        if engram_format != "fp8":
-            raise ValueError(
-                f"--reuse-engram-from only supports --engram-format fp8 (got --engram-format {engram_format!r})"
-            )
         dst_weight = f"model.layers.{layer_idx}.engram_layer.multi_head_embedding.weight"
         dst_scale = f"model.layers.{layer_idx}.engram_layer.multi_head_embedding.scale"
+        dst_gs = (
+            f"model.layers.{layer_idx}.engram_layer.multi_head_embedding.weight_scale_2"
+            if engram_format == "nvfp4"
+            else None
+        )
         return _gather_engram_rows_from_file(
             reuse_reader,
             dst_weight,
             row_ids,
             scale_name=dst_scale,
+            global_scale_name=dst_gs,
         ).to(device=device)
+    assert bf16_rows is not None
     return _round_trip_engram_rows(
         bf16_rows.to(device=device),
         engram_format=engram_format,
@@ -2182,6 +2420,58 @@ def _load_quantized_engram_rows(
 # ---------------------------------------------------------------------------
 # Main streaming quantization driver
 # ---------------------------------------------------------------------------
+
+
+@torch.no_grad()
+def _recompute_quantized_h2(
+    routed_cache: list[tuple[torch.Tensor, torch.Tensor]],
+    deq_gate: torch.Tensor,
+    deq_up: torch.Tensor,
+    stats: ExpertCalibStats,
+    swiglu_limit: float,
+    device: torch.device,
+) -> None:
+    """Recompute H2 and x2 activation statistics using quantized NVFP4 gate_proj and up_proj."""
+    num_experts = deq_gate.shape[0]
+    stats.x2_amax.zero_()
+    stats.x2_sq_sum.zero_()
+    if stats.H2 is not None:
+        stats.H2.zero_()
+    stats.global_x2_amax = 0.0
+
+    for rin_cpu, tidx_cpu in routed_cache:
+        rin = rin_cpu.to(device, non_blocking=True)
+        tidx = tidx_cpu.to(device=device, dtype=torch.long, non_blocking=True)
+        top_k = tidx.shape[1]
+        flat_exp = tidx.reshape(-1)
+        flat_tok = torch.arange(rin.shape[0], device=device).repeat_interleave(top_k)
+        order = torch.argsort(flat_exp)
+        sorted_exp = flat_exp[order]
+        sorted_tok = flat_tok[order]
+        counts = torch.bincount(sorted_exp, minlength=num_experts)
+        offsets = torch.zeros(num_experts + 1, dtype=torch.int64, device=device)
+        offsets[1:] = counts.cumsum(0)
+        counts_cpu = counts.tolist()
+        offsets_cpu = offsets.tolist()
+        for e in range(num_experts):
+            c = counts_cpu[e]
+            if c == 0:
+                continue
+            s0, s1 = offsets_cpu[e], offsets_cpu[e + 1]
+            xe = rin[sorted_tok[s0:s1]]
+            gate = F.linear(xe, deq_gate[e])
+            up = F.linear(xe, deq_up[e])
+            if swiglu_limit > 0.0:
+                gate = gate.clamp(max=swiglu_limit)
+                up = up.clamp(min=-swiglu_limit, max=swiglu_limit)
+            inf = (F.silu(gate) * up).float()
+            amax2 = inf.abs().amax()
+            stats.x2_amax[e] = torch.maximum(stats.x2_amax[e], amax2)
+            stats.x2_sq_sum[e] += inf.square().sum(dim=0, dtype=torch.float64)
+            if stats.H2 is not None:
+                stats.H2[e].addmm_(inf.T, inf)
+            stats.global_x2_amax = max(stats.global_x2_amax, float(amax2.item()))
+        del rin, tidx
 
 
 @torch.no_grad()
@@ -2207,6 +2497,12 @@ def quantize_checkpoint(
     use_gptq: bool = True,
     gptq_down_proj: bool = True,
     gptq_batch_size: int = 64,
+    gptq_quantized_h2: bool = False,
+    gptq_h1_pool_shrink: float = 0.0,
+    gptq_h2_diag_shrink: float = 0.0,
+    gptq_block_actorder: bool = False,
+    gptq_reselect_scales: bool = False,
+    resume: bool = False,
     shard_bytes: int = 4 * (1 << 30),
     sync_dir: Path | None = None,
     move_to_sync_dir: bool = False,
@@ -2218,10 +2514,6 @@ def quantize_checkpoint(
     seed: int = 42,
 ) -> dict:
     """Run full streaming calibration and quantization of a BF16 Hy4-flash checkpoint."""
-    if reuse_engram_from is not None and engram_format != "fp8":
-        raise ValueError(
-            f"--reuse-engram-from only supports --engram-format fp8 (got --engram-format {engram_format!r})"
-        )
     t0 = time.monotonic()
     if input_hf is not None:
         reader: ShardedSafetensorsReader | HfRangeSafetensorsReader = HfRangeSafetensorsReader(
@@ -2270,25 +2562,150 @@ def quantize_checkpoint(
             if sync_dir is not None:
                 shutil.copy2(item, sync_dir / item.name)
 
-    # 1. Build calibration token IDs and embed them into 4-stream CPU BF16 activations.
+    # 1. Build calibration buckets and embed them into 4-stream CPU BF16 activations.
+    calib_buckets = build_calibration_buckets(
+        meta_root,
+        num_calib_samples,
+        calib_seq_len,
+        pad_id=engram_pad_id,
+        calib_file=calib_file,
+        seed=seed,
+    )
+    total_valid_tokens = sum(int(m.sum().item()) for _, m in calib_buckets)
+    bkt_desc = ", ".join(f"{ids.shape[0]}x{ids.shape[1]}" for ids, _ in calib_buckets)
     print(
-        f"[calib] Preparing {num_calib_samples} x {calib_seq_len} calibration tokens "
-        f"(dense_policy={dense_policy}, gptq={use_gptq}, gptq_down={gptq_down_proj}, inline_verify={inline_verify})..."
+        f"[calib] Preparing {total_valid_tokens:,} valid calibration tokens across buckets [{bkt_desc}] "
+        f"(dense_policy={dense_policy}, gptq={use_gptq}, gptq_down={gptq_down_proj}, "
+        f"q_h2={gptq_quantized_h2}, h1_shrink={gptq_h1_pool_shrink}, h2_shrink={gptq_h2_diag_shrink}, "
+        f"blk_actorder={gptq_block_actorder}, resel={gptq_reselect_scales}, inline_verify={inline_verify})...",
+        flush=True,
     )
-    calib_ids = build_calibration_tokens(
-        meta_root, num_calib_samples, calib_seq_len, calib_file=calib_file, seed=seed
-    )
-    ngram_tokens = _build_ngram_tokens(calib_ids, engram_max_ngram, engram_pad_id)
-    engram_mask = (
-        (calib_ids != image_token_id)
-        & (calib_ids != video_token_id)
-        & (calib_ids != engram_pad_id)
-    )
+    ngram_buckets = [_build_ngram_tokens(ids, engram_max_ngram, engram_pad_id) for ids, _ in calib_buckets]
+    engram_mask_buckets = [
+        mask & (ids != image_token_id) & (ids != video_token_id) & (ids != engram_pad_id)
+        for ids, mask in calib_buckets
+    ]
 
-    embed_w = reader.get_tensor("model.embed_tokens.weight", device="cpu")
-    writer.add("model.embed_tokens.weight", embed_w)
-    # hidden_streams lives on CPU RAM: [N, S, 4, 3072] BF16.
-    hidden_streams_cpu = F.embedding(calib_ids, embed_w).unsqueeze(2).expand(-1, -1, hc_mult, -1).contiguous()
+    # Partition tensor names by layer vs non-layer.
+    layer_tensors: dict[int, list[str]] = defaultdict(list)
+    non_layer_tensors: list[str] = []
+    for name in sorted(reader.keys()):
+        if name == "model.embed_tokens.weight":
+            continue
+        if name.startswith("model.layers."):
+            layer_idx = int(name.split(".")[2])
+            layer_tensors[layer_idx].append(name)
+        else:
+            non_layer_tensors.append(name)
+
+    indexed_layers = frozenset(i for i in range(num_layers) if _layer_config_info(text_cfg, i)["is_indexed"])
+
+    def _expected_layer_output_keys(idx: int) -> set[str]:
+        info_l = _layer_config_info(text_cfg, idx)
+        ekey = f"model.layers.{idx}.engram_layer.multi_head_embedding.embedding.weight"
+        mp_l = f"model.layers.{idx}.mlp"
+        out_keys: set[str] = set()
+        for n in layer_tensors[idx]:
+            if n == ekey:
+                if not skip_engram_tables:
+                    ep = f"model.layers.{idx}.engram_layer.multi_head_embedding"
+                    out_keys.add(f"{ep}.weight")
+                    out_keys.add(f"{ep}.scale")
+                    if engram_format == "nvfp4":
+                        out_keys.add(f"{ep}.weight_scale_2")
+            elif info_l["is_sparse_mlp"] and n in (f"{mp_l}.experts.gate_up_proj", f"{mp_l}.experts.down_proj"):
+                continue
+            elif _is_mxfp8_linear(n, dense_policy=dense_policy, indexed_layers=indexed_layers):
+                pfx = n[:-7]
+                out_keys.add(f"{pfx}.weight")
+                out_keys.add(f"{pfx}.weight_scale")
+            else:
+                out_keys.add(n)
+        if info_l["is_sparse_mlp"]:
+            for proj_name in ("gate_proj", "up_proj", "down_proj"):
+                epfx = f"{mp_l}.experts.{proj_name}"
+                for sfx in ("weight", "weight_scale", "weight_scale_2", "input_scale"):
+                    out_keys.add(f"{epfx}.{sfx}")
+        return out_keys
+
+    resume_until = 0
+    resume_reader: ShardedSafetensorsReader | None = None
+    if resume:
+        if sync_dir is not None:
+            raise ValueError("--resume is not supported with --sync-dir")
+        if inline_verify:
+            raise ValueError("--resume is not supported with --inline-verify")
+        if not propagate_quantized:
+            raise ValueError("--resume requires propagate_quantized=True")
+        shard_paths = sorted(output_dir.glob("shard-*.safetensors"))
+        if shard_paths:
+            existing_map: dict[str, str] = {}
+            shard_headers: list[tuple[Path, dict]] = []
+            for sp in shard_paths:
+                hdr, _ = _safetensors_header_bytes(sp)
+                shard_headers.append((sp, hdr))
+                for k in hdr:
+                    if k != "__metadata__":
+                        existing_map[k] = sp.name
+            if "model.embed_tokens.weight" in existing_map:
+                while resume_until < num_layers and _expected_layer_output_keys(resume_until).issubset(existing_map):
+                    resume_until += 1
+            if resume_until > 0:
+                keep_keys = {"model.embed_tokens.weight"}
+                for idx in range(resume_until):
+                    keep_keys.update(_expected_layer_output_keys(idx))
+                    info_l = _layer_config_info(text_cfg, idx)
+                    if info_l["is_sparse_mlp"]:
+                        mp_l = f"model.layers.{idx}.mlp"
+                        for proj_name in ("gate_proj", "up_proj", "down_proj"):
+                            quantized_layers_cfg[f"{mp_l}.experts.{proj_name}"] = {"quant_algo": "NVFP4", "group_size": 16}
+                    for n in layer_tensors[idx]:
+                        if _is_mxfp8_linear(n, dense_policy=dense_policy, indexed_layers=indexed_layers):
+                            quantized_layers_cfg[n[:-7]] = {"quant_algo": "MXFP8", "group_size": 32}
+                kept_shards: list[tuple[Path, dict[str, int]]] = []
+                for sp, hdr in shard_headers:
+                    skeys = [k for k in hdr if k != "__metadata__"]
+                    in_keep = [k for k in skeys if k in keep_keys]
+                    if len(in_keep) == len(skeys):
+                        entries = {k: int(hdr[k]["data_offsets"][1]) - int(hdr[k]["data_offsets"][0]) for k in skeys}
+                        kept_shards.append((sp, entries))
+                    elif in_keep:
+                        trimmed: dict[str, torch.Tensor] = {}
+                        entries = {}
+                        with safe_open(str(sp), framework="pt", device="cpu") as h:
+                            for k in in_keep:
+                                t = h.get_tensor(k)
+                                trimmed[k] = t
+                                entries[k] = t.numel() * t.element_size()
+                        tmp_sp = sp.with_suffix(".safetensors.tmp")
+                        save_file(trimmed, str(tmp_sp))
+                        os.replace(tmp_sp, sp)
+                        del trimmed
+                        kept_shards.append((sp, entries))
+                    else:
+                        sp.unlink()
+                for new_i, (sp, entries) in enumerate(kept_shards, start=1):
+                    target_name = f"shard-{new_i:05d}.safetensors"
+                    if sp.name != target_name:
+                        os.replace(sp, output_dir / target_name)
+                    writer.register_external_shard(target_name, entries)
+                resume_reader = ShardedSafetensorsReader(output_dir, weight_map=writer.weight_map)
+                print(
+                    f"[resume] Keeping {len(kept_shards)} shards covering embed_tokens + layers 0..{resume_until - 1}; "
+                    f"replaying Pass B through layer {resume_until - 1} before quantizing layer {resume_until}..",
+                    flush=True,
+                )
+
+    if resume_reader is not None:
+        embed_w = resume_reader.get_tensor("model.embed_tokens.weight", device="cpu")
+    else:
+        embed_w = reader.get_tensor("model.embed_tokens.weight", device="cpu")
+        writer.add("model.embed_tokens.weight", embed_w)
+    # hidden_streams_buckets lives on CPU RAM: list of [N_b, S_b, 4, 3072] BF16.
+    hidden_streams_buckets = [
+        F.embedding(ids, embed_w).unsqueeze(2).expand(-1, -1, hc_mult, -1).contiguous()
+        for ids, _ in calib_buckets
+    ]
 
     eval_ids = eval_ngram_tokens = eval_engram_mask = None
     eval_bf16_streams = eval_quant_streams = None
@@ -2310,18 +2727,6 @@ def quantize_checkpoint(
     del embed_w
     gc.collect()
 
-    # Partition tensor names by layer vs non-layer.
-    layer_tensors: dict[int, list[str]] = defaultdict(list)
-    non_layer_tensors: list[str] = []
-    for name in sorted(reader.keys()):
-        if name == "model.embed_tokens.weight":
-            continue
-        if name.startswith("model.layers."):
-            layer_idx = int(name.split(".")[2])
-            layer_tensors[layer_idx].append(name)
-        else:
-            non_layer_tensors.append(name)
-
     is_hf = isinstance(reader, HfRangeSafetensorsReader)
     prefetch_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1) if is_hf else None
 
@@ -2330,17 +2735,125 @@ def quantize_checkpoint(
         return [n for n in layer_tensors[idx] if n != ekey]
 
     next_layer_fut = (
-        prefetch_pool.submit(reader.fetch_tensors, _layer_non_engram_names(0))
-        if prefetch_pool is not None and num_layers > 0
+        prefetch_pool.submit(reader.fetch_tensors, _layer_non_engram_names(resume_until))
+        if prefetch_pool is not None and resume_until < num_layers
         else None
     )
 
-    # 2. Stream layers 0..num_layers-1: calibrate -> quantize -> write -> drop.
+    # 2. Stream layers 0..num_layers-1: replay resumed layers or calibrate -> quantize -> write -> drop.
     for layer_idx in range(num_layers):
         lt0 = time.monotonic()
         info = _layer_config_info(text_cfg, layer_idx)
         names = layer_tensors[layer_idx]
         engram_table_key = f"model.layers.{layer_idx}.engram_layer.multi_head_embedding.embedding.weight"
+
+        if resume_reader is not None and layer_idx < resume_until:
+            mp = f"model.layers.{layer_idx}.mlp"
+            ep = f"model.layers.{layer_idx}.engram_layer.multi_head_embedding"
+            engram_skip = {f"{ep}.weight", f"{ep}.scale", f"{ep}.weight_scale_2"}
+            weights_r: dict[str, torch.Tensor] = {}
+            for k in sorted(_expected_layer_output_keys(layer_idx)):
+                if k in engram_skip:
+                    continue
+                weights_r[k] = resume_reader.get_tensor(k, device=device)
+            q_exp_r = None
+            if info["is_sparse_mlp"]:
+                num_experts = int(text_cfg["n_routed_experts"])
+                lat_dim = int(text_cfg["routed_expert_hidden_size"])
+                inter_dim = int(text_cfg["moe_intermediate_size"])
+                deq_gate = torch.empty((num_experts, inter_dim, lat_dim), dtype=torch.bfloat16, device=device)
+                deq_up = torch.empty_like(deq_gate)
+                deq_down = torch.empty((num_experts, lat_dim, inter_dim), dtype=torch.bfloat16, device=device)
+                for e in range(num_experts):
+                    deq_gate[e].copy_(dequantize_nvfp4(
+                        weights_r[f"{mp}.experts.gate_proj.weight"][e],
+                        weights_r[f"{mp}.experts.gate_proj.weight_scale"][e],
+                        weights_r[f"{mp}.experts.gate_proj.weight_scale_2"][e],
+                    ).to(torch.bfloat16))
+                    deq_up[e].copy_(dequantize_nvfp4(
+                        weights_r[f"{mp}.experts.up_proj.weight"][e],
+                        weights_r[f"{mp}.experts.up_proj.weight_scale"][e],
+                        weights_r[f"{mp}.experts.up_proj.weight_scale_2"][e],
+                    ).to(torch.bfloat16))
+                    deq_down[e].copy_(dequantize_nvfp4(
+                        weights_r[f"{mp}.experts.down_proj.weight"][e],
+                        weights_r[f"{mp}.experts.down_proj.weight_scale"][e],
+                        weights_r[f"{mp}.experts.down_proj.weight_scale_2"][e],
+                    ).to(torch.bfloat16))
+                for proj_name in ("gate_proj", "up_proj", "down_proj"):
+                    for sfx in ("weight", "weight_scale", "weight_scale_2", "input_scale"):
+                        weights_r.pop(f"{mp}.experts.{proj_name}.{sfx}", None)
+                q_exp_r = dict(deq_gate=deq_gate, deq_up=deq_up, deq_down=deq_down)
+
+            eg_buckets_r: list[torch.Tensor] | None = None
+            if info["has_engram"] and resume_reader.has(f"{ep}.weight"):
+                layer_id_1based = layer_idx + 1
+                lt_tensor = weights_r[f"model.layers.{layer_idx}.engram_layer.lookup_table"].cpu()
+                comp_vocab = int(lt_tensor.max().item()) + 1
+                multipliers = _draw_engram_multipliers(layer_id_1based, comp_vocab, engram_max_ngram, engram_seed)
+                head_vocab_sizes = [
+                    sz for order in text_cfg["engram_layer_head_vocab_sizes"][str(layer_id_1based)] for sz in order
+                ]
+                rids_r = [
+                    _hash_engram_rows(
+                        ng_b, lt_tensor, multipliers, head_vocab_sizes, engram_pad_id, engram_max_ngram, engram_n_head
+                    )
+                    for ng_b in ngram_buckets
+                ]
+                eg_buckets_r = [
+                    _load_quantized_engram_rows(
+                        layer_idx=layer_idx,
+                        row_ids=rids_b,
+                        bf16_rows=None,
+                        engram_format=engram_format,
+                        global_scale=None,
+                        reuse_reader=resume_reader,
+                        device=torch.device("cpu"),
+                    )
+                    for rids_b in rids_r
+                ]
+
+            next_streams_r = [torch.empty_like(hs_b) for hs_b in hidden_streams_buckets]
+            for bi, hs_b in enumerate(hidden_streams_buckets):
+                n_b, s_b = hs_b.shape[0], hs_b.shape[1]
+                mb_b = max(1, (micro_batch_size * 1024) // max(s_b, 1))
+                _, mask_b = calib_buckets[bi]
+                em_b = engram_mask_buckets[bi]
+                eg_b = None if eg_buckets_r is None else eg_buckets_r[bi]
+                for b0 in range(0, n_b, mb_b):
+                    b1 = min(n_b, b0 + mb_b)
+                    batch_in = hs_b[b0:b1].to(device, non_blocking=True)
+                    eg = None if eg_b is None else eg_b[b0:b1].to(device, non_blocking=True)
+                    em = None if eg_b is None else em_b[b0:b1]
+                    batch_out = _forward_decoder_layer(
+                        batch_in,
+                        layer_idx,
+                        text_cfg,
+                        weights_r,
+                        engram_gathered=eg,
+                        engram_mask=em,
+                        engram_already_quantized=True,
+                        valid_mask=mask_b[b0:b1],
+                        stats=None,
+                        quantized_experts=q_exp_r,
+                        dequantize_mxfp8_linears=True,
+                    )
+                    next_streams_r[bi][b0:b1].copy_(batch_out.cpu())
+                    del batch_in, batch_out, eg
+            hidden_streams_buckets = next_streams_r
+            del weights_r, q_exp_r, eg_buckets_r
+            torch.cuda.empty_cache()
+            print(
+                f"[layer {layer_idx:02d}/{num_layers - 1}] "
+                f"{'indexed' if info['is_indexed'] else 'swa    '} "
+                f"{'moe' if info['is_sparse_mlp'] else 'dns'} "
+                f"(resumed Pass B replay) {time.monotonic() - lt0:.1f}s",
+                flush=True,
+            )
+            if layer_idx == resume_until - 1:
+                resume_reader.close()
+                resume_reader = None
+            continue
 
         # Load non-Engram-table weights for this layer to GPU (overlapping Layer L+1 HF download).
         weights: dict[str, torch.Tensor] = {}
@@ -2362,24 +2875,47 @@ def quantize_checkpoint(
                 weights[name] = reader.get_tensor(name, device=device)
 
         # If this layer has an Engram table, pre-gather only the unique rows hit by calib_ids (and eval_ids).
-        engram_calib_gathered = None
+        engram_calib_gathered_buckets: list[torch.Tensor] | None = None
         engram_eval_bf16 = None
-        engram_calib_row_ids = None
+        engram_calib_row_id_buckets: list[torch.Tensor] | None = None
         engram_eval_row_ids = None
+        engram_pass_a_reused = False
         src_engram_shape: tuple[int, ...] | None = None
         if info["has_engram"] and reader.has(engram_table_key):
             layer_id_1based = layer_idx + 1
-            src_engram_shape = tuple(reader.raw_tensor_info(engram_table_key)[2])
+            src_engram_shape = reader.tensor_shape(engram_table_key)
             lt_tensor = weights[f"model.layers.{layer_idx}.engram_layer.lookup_table"].cpu()
             comp_vocab = int(lt_tensor.max().item()) + 1
             multipliers = _draw_engram_multipliers(layer_id_1based, comp_vocab, engram_max_ngram, engram_seed)
             head_vocab_sizes = [
                 sz for order in text_cfg["engram_layer_head_vocab_sizes"][str(layer_id_1based)] for sz in order
             ]
-            engram_calib_row_ids = _hash_engram_rows(
-                ngram_tokens, lt_tensor, multipliers, head_vocab_sizes, engram_pad_id, engram_max_ngram, engram_n_head
-            )
-            engram_calib_gathered = _gather_engram_rows_from_file(reader, engram_table_key, engram_calib_row_ids)
+            engram_calib_row_id_buckets = [
+                _hash_engram_rows(
+                    ng_b, lt_tensor, multipliers, head_vocab_sizes, engram_pad_id, engram_max_ngram, engram_n_head
+                )
+                for ng_b in ngram_buckets
+            ]
+            if reuse_reader is not None and not inline_verify:
+                # Gather directly from the reused local quantized Engram shard (zero 29.5 GiB HF download).
+                engram_calib_gathered_buckets = [
+                    _load_quantized_engram_rows(
+                        layer_idx=layer_idx,
+                        row_ids=rids_b,
+                        bf16_rows=None,
+                        engram_format=engram_format,
+                        global_scale=None,
+                        reuse_reader=reuse_reader,
+                        device=torch.device("cpu"),
+                    )
+                    for rids_b in engram_calib_row_id_buckets
+                ]
+                engram_pass_a_reused = True
+            else:
+                engram_calib_gathered_buckets = [
+                    _gather_engram_rows_from_file(reader, engram_table_key, rids_b)
+                    for rids_b in engram_calib_row_id_buckets
+                ]
             if inline_verify and eval_ngram_tokens is not None:
                 engram_eval_row_ids = _hash_engram_rows(
                     eval_ngram_tokens, lt_tensor, multipliers, head_vocab_sizes, engram_pad_id, engram_max_ngram, engram_n_head
@@ -2407,29 +2943,44 @@ def quantize_checkpoint(
                 use_gptq=use_gptq,
             )
 
-        # Pass A: Run BF16 layer forward over calibration micro-batches to gather stats.
-        next_streams_cpu = torch.empty_like(hidden_streams_cpu) if not propagate_quantized else None
-        for b0 in range(0, num_calib_samples, micro_batch_size):
-            b1 = min(num_calib_samples, b0 + micro_batch_size)
-            batch_in = hidden_streams_cpu[b0:b1].to(device, non_blocking=True)
-            eg = None if engram_calib_gathered is None else engram_calib_gathered[b0:b1]
-            em = None if engram_calib_gathered is None else engram_mask[b0:b1]
-            batch_out = _forward_decoder_layer(
-                batch_in,
-                layer_idx,
-                text_cfg,
-                weights,
-                engram_gathered=eg,
-                engram_mask=em,
-                stats=stats,
-            )
-            if next_streams_cpu is not None:
-                next_streams_cpu[b0:b1].copy_(batch_out.cpu())
-            del batch_in, batch_out
+        # Pass A: Run BF16 layer forward over calibration buckets to gather stats.
+        next_streams_buckets = (
+            [torch.empty_like(hs_b) for hs_b in hidden_streams_buckets] if not propagate_quantized else None
+        )
+        routed_cache: list[tuple[torch.Tensor, torch.Tensor]] | None = (
+            [] if (info["is_sparse_mlp"] and use_gptq and gptq_down_proj and gptq_quantized_h2) else None
+        )
+        for bi, hs_b in enumerate(hidden_streams_buckets):
+            n_b, s_b = hs_b.shape[0], hs_b.shape[1]
+            mb_b = max(1, (micro_batch_size * 1024) // max(s_b, 1))
+            _, mask_b = calib_buckets[bi]
+            eg_b = None if engram_calib_gathered_buckets is None else engram_calib_gathered_buckets[bi]
+            em_b = engram_mask_buckets[bi]
+            for b0 in range(0, n_b, mb_b):
+                b1 = min(n_b, b0 + mb_b)
+                batch_in = hs_b[b0:b1].to(device, non_blocking=True)
+                eg = None if eg_b is None else eg_b[b0:b1]
+                em = None if eg_b is None else em_b[b0:b1]
+                batch_out = _forward_decoder_layer(
+                    batch_in,
+                    layer_idx,
+                    text_cfg,
+                    weights,
+                    engram_gathered=eg,
+                    engram_mask=em,
+                    engram_already_quantized=engram_pass_a_reused,
+                    valid_mask=mask_b[b0:b1],
+                    stats=stats,
+                    capture_routed_in=routed_cache,
+                )
+                if next_streams_buckets is not None:
+                    next_streams_buckets[bi][b0:b1].copy_(batch_out.cpu())
+                del batch_in, batch_out
 
         # Quantize this layer's weights.
         quantized_experts_gpu = None
         need_deq_experts = propagate_quantized or inline_verify
+        hit_summary = "zero_hit_experts=0"
         if info["is_sparse_mlp"]:
             assert stats is not None
             mp = f"model.layers.{layer_idx}.mlp"
@@ -2438,6 +2989,7 @@ def quantize_checkpoint(
             num_experts = w_gu.shape[0]
             inter_dim = w_gu.shape[1] // 2
             lat_dim = w_gu.shape[2]
+            swiglu_limit = float(text_cfg.get("swiglu_limit", 10.0))
 
             gate_w = torch.empty((num_experts, inter_dim, lat_dim // 2), dtype=torch.uint8, device=device)
             gate_s = torch.empty((num_experts, inter_dim, lat_dim // 16), dtype=torch.float8_e4m3fn, device=device)
@@ -2454,7 +3006,17 @@ def quantize_checkpoint(
             fallback_x1 = max(stats.global_x1_amax, 1e-4)
             fallback_x2 = max(stats.global_x2_amax, 1e-4)
             counts_list = stats.counts.tolist()
-            zero_hit_experts = 0
+            zero_hit_experts = sum(1 for c in counts_list if c == 0)
+            lt256_experts = sum(1 for c in counts_list if c < 256)
+            cnt_arr = np.array(counts_list, dtype=np.int64)
+            q_min, q_p1, q_p5, q_p50, q_max = (
+                int(cnt_arr.min()),
+                int(np.percentile(cnt_arr, 1)),
+                int(np.percentile(cnt_arr, 5)),
+                int(np.percentile(cnt_arr, 50)),
+                int(cnt_arr.max()),
+            )
+            hit_summary = f"hits(min/p1/p5/p50/max)={q_min}/{q_p1}/{q_p5}/{q_p50}/{q_max} lt256={lt256_experts} zero={zero_hit_experts}"
 
             # Leave 1.5x headroom in weight_scale_2 (divide by 448*4 instead of 448*6)
             # so Four-Over-Six (1.5x scale) is never clamped on the largest-magnitude blocks.
@@ -2472,28 +3034,58 @@ def quantize_checkpoint(
                     x1_am = max(float(stats.x1_amax[e].item()), 1e-4)
                     x2_am = max(float(stats.x2_amax[e].item()), 1e-4)
                 else:
-                    zero_hit_experts += 1
                     x1_am = fallback_x1
                     x2_am = fallback_x2
                 a1_scale[e] = x1_am / (FP8_E4M3_MAX * FP4_E2M1_MAX)
                 a2_scale[e] = x2_am / (FP8_E4M3_MAX * FP4_E2M1_MAX)
 
+            pre_deq_gate: torch.Tensor | None = None
+            pre_deq_up: torch.Tensor | None = None
             if use_gptq and stats.H1 is not None and stats.H2 is not None:
+                h1_pool: torch.Tensor | None = None
+                if gptq_h1_pool_shrink > 0.0 and int(stats.counts.sum().item()) > 0:
+                    h1_pool = stats.H1.sum(dim=0) / float(stats.counts.sum().item())
+
                 for e0 in range(0, num_experts, gptq_batch_size):
                     e1 = min(num_experts, e0 + gptq_batch_size)
                     cnt_sl = stats.counts[e0:e1]
                     gate_w[e0:e1], gate_s[e0:e1] = quantize_nvfp4_gptq_batched(
                         w_gu[e0:e1, :inter_dim], w13_s2[e0:e1], stats.H1[e0:e1], cnt_sl,
                         mse_factors=mse_factors, base_damp=0.01,
+                        h_pool=h1_pool, h_pool_shrink=gptq_h1_pool_shrink,
+                        block_actorder=gptq_block_actorder, reselect_scales=gptq_reselect_scales,
                     )
                     up_w[e0:e1], up_s[e0:e1] = quantize_nvfp4_gptq_batched(
                         w_gu[e0:e1, inter_dim:], w13_s2[e0:e1], stats.H1[e0:e1], cnt_sl,
                         mse_factors=mse_factors, base_damp=0.01,
+                        h_pool=h1_pool, h_pool_shrink=gptq_h1_pool_shrink,
+                        block_actorder=gptq_block_actorder, reselect_scales=gptq_reselect_scales,
                     )
+                del h1_pool
+                stats.H1 = None
+
+                if gptq_down_proj and gptq_quantized_h2 and routed_cache is not None:
+                    pre_deq_gate = torch.empty((num_experts, inter_dim, lat_dim), dtype=torch.bfloat16, device=device)
+                    pre_deq_up = torch.empty_like(pre_deq_gate)
+                    for e in range(num_experts):
+                        pre_deq_gate[e].copy_(dequantize_nvfp4(gate_w[e], gate_s[e], w13_s2[e]).to(torch.bfloat16))
+                        pre_deq_up[e].copy_(dequantize_nvfp4(up_w[e], up_s[e], w13_s2[e]).to(torch.bfloat16))
+                    _recompute_quantized_h2(routed_cache, pre_deq_gate, pre_deq_up, stats, swiglu_limit, device)
+                    routed_cache.clear()
+                    fallback_x2 = max(stats.global_x2_amax, 1e-4)
+                    for e in range(num_experts):
+                        x2_am = max(float(stats.x2_amax[e].item()), 1e-4) if counts_list[e] > 0 else fallback_x2
+                        a2_scale[e] = x2_am / (FP8_E4M3_MAX * FP4_E2M1_MAX)
+
+                for e0 in range(0, num_experts, gptq_batch_size):
+                    e1 = min(num_experts, e0 + gptq_batch_size)
+                    cnt_sl = stats.counts[e0:e1]
                     if gptq_down_proj:
                         down_w[e0:e1], down_s[e0:e1] = quantize_nvfp4_gptq_batched(
                             w_dn[e0:e1], w2_s2[e0:e1], stats.H2[e0:e1], cnt_sl,
                             mse_factors=mse_factors, base_damp=0.02,
+                            h_diag_shrink=gptq_h2_diag_shrink,
+                            block_actorder=gptq_block_actorder, reselect_scales=gptq_reselect_scales,
                         )
                     else:
                         for e in range(e0, e1):
@@ -2510,9 +3102,10 @@ def quantize_checkpoint(
                     down_w[e], down_s[e] = quantize_nvfp4_mse_block16(w_dn[e], w2_s2[e], h2, mse_factors)
 
             del w_gu, w_dn
-            if stats.H1 is not None:
-                stats.H1 = None
-                stats.H2 = None
+            if routed_cache is not None:
+                routed_cache.clear()
+            stats.H1 = None
+            stats.H2 = None
             for proj_name, pw, ps, ps2, pis in (
                 ("gate_proj", gate_w, gate_s, w13_s2, a1_scale),
                 ("up_proj", up_w, up_s, w13_s2, a1_scale),
@@ -2526,25 +3119,23 @@ def quantize_checkpoint(
                 quantized_layers_cfg[eprefix] = {"quant_algo": "NVFP4", "group_size": 16}
 
             if need_deq_experts:
-                # Pre-dequantize this layer's NVFP4 experts once for Pass B / inline verify.
-                deq_gate = torch.empty((num_experts, inter_dim, lat_dim), dtype=torch.bfloat16, device=device)
-                deq_up = torch.empty_like(deq_gate)
+                deq_gate = pre_deq_gate if pre_deq_gate is not None else torch.empty((num_experts, inter_dim, lat_dim), dtype=torch.bfloat16, device=device)
+                deq_up = pre_deq_up if pre_deq_up is not None else torch.empty_like(deq_gate)
                 deq_down = torch.empty((num_experts, lat_dim, inter_dim), dtype=torch.bfloat16, device=device)
                 for e in range(num_experts):
-                    deq_gate[e].copy_(dequantize_nvfp4(gate_w[e], gate_s[e], w13_s2[e]).to(torch.bfloat16))
-                    deq_up[e].copy_(dequantize_nvfp4(up_w[e], up_s[e], w13_s2[e]).to(torch.bfloat16))
+                    if pre_deq_gate is None:
+                        deq_gate[e].copy_(dequantize_nvfp4(gate_w[e], gate_s[e], w13_s2[e]).to(torch.bfloat16))
+                        deq_up[e].copy_(dequantize_nvfp4(up_w[e], up_s[e], w13_s2[e]).to(torch.bfloat16))
                     deq_down[e].copy_(dequantize_nvfp4(down_w[e], down_s[e], w2_s2[e]).to(torch.bfloat16))
-                del gate_w, gate_s, up_w, up_s, down_w, down_s, w13_s2, w2_s2, a1_scale, a2_scale
+                del gate_w, gate_s, up_w, up_s, down_w, down_s, w13_s2, w2_s2, a1_scale, a2_scale, pre_deq_gate, pre_deq_up
                 quantized_experts_gpu = dict(deq_gate=deq_gate, deq_up=deq_up, deq_down=deq_down)
             else:
-                del gate_w, gate_s, up_w, up_s, down_w, down_s, w13_s2, w2_s2, a1_scale, a2_scale
-        else:
-            zero_hit_experts = 0
+                del gate_w, gate_s, up_w, up_s, down_w, down_s, w13_s2, w2_s2, a1_scale, a2_scale, pre_deq_gate, pre_deq_up
 
         # Quantize selected MXFP8 linears and preserve remaining tensors verbatim in BF16.
         for name in list(weights.keys()):
             tensor = weights[name]
-            if _is_mxfp8_linear(name, dense_policy=dense_policy):
+            if _is_mxfp8_linear(name, dense_policy=dense_policy, indexed_layers=indexed_layers):
                 prefix = name[:-7]
                 q, s = quantize_mxfp8_block32(tensor)
                 writer.add(f"{prefix}.weight", q)
@@ -2567,11 +3158,16 @@ def quantize_checkpoint(
             if not skip_engram_tables:
                 writer.flush()
                 if reuse_reader is not None:
-                    wb, sb = _reuse_engram_table(
-                        reuse_reader, writer, layer_idx, expected_shape=src_engram_shape
+                    wb, sb, engram_global_scale = _reuse_engram_table(
+                        reuse_reader,
+                        writer,
+                        layer_idx,
+                        engram_format=engram_format,
+                        expected_shape=src_engram_shape,
                     )
                     active_reuse_reader = reuse_reader
-                    engram_msg = f" + engram={(wb + sb) / (1 << 30):.2f} GiB (reused)"
+                    extra = 4 if engram_format == "nvfp4" else 0
+                    engram_msg = f" + engram_{engram_format}={(wb + sb + extra) / (1 << 30):.2f} GiB (reused)"
                 elif engram_format == "nvfp4":
                     wb, sb, engram_global_scale = stream_quantize_engram_table_nvfp4(reader, writer, layer_idx, device)
                     engram_msg = f" + engram_nvfp4={(wb + sb + 4) / (1 << 30):.2f} GiB"
@@ -2579,7 +3175,10 @@ def quantize_checkpoint(
                     wb, sb = stream_quantize_engram_table(reader, writer, layer_idx, device)
                     engram_msg = f" + engram_fp8={(wb + sb) / (1 << 30):.2f} GiB"
             elif engram_format == "nvfp4":
-                engram_global_scale = _compute_engram_nvfp4_global_scale(reader, layer_idx, device)
+                if reuse_reader is not None:
+                    active_reuse_reader = reuse_reader
+                else:
+                    engram_global_scale = _compute_engram_nvfp4_global_scale(reader, layer_idx, device)
             if isinstance(reader, HfRangeSafetensorsReader):
                 reader.release_temp_shard(engram_table_key)
 
@@ -2611,60 +3210,65 @@ def quantize_checkpoint(
         # quantized weights and exact shipped Engram activations so layer i+1
         # calibrates on realistic quantized activations.
         if propagate_quantized:
-            engram_calib_reused_cpu = (
-                _load_quantized_engram_rows(
-                    layer_idx=layer_idx,
-                    row_ids=engram_calib_row_ids,
-                    bf16_rows=engram_calib_gathered,
-                    engram_format=engram_format,
-                    global_scale=None,
-                    reuse_reader=active_reuse_reader,
-                    device=torch.device("cpu"),
-                )
-                if active_reuse_reader is not None
-                and engram_calib_gathered is not None
-                and engram_calib_row_ids is not None
-                else None
-            )
-            next_streams_cpu = torch.empty_like(hidden_streams_cpu)
-            for b0 in range(0, num_calib_samples, micro_batch_size):
-                b1 = min(num_calib_samples, b0 + micro_batch_size)
-                batch_in = hidden_streams_cpu[b0:b1].to(device, non_blocking=True)
-                if engram_calib_gathered is None or engram_calib_row_ids is None:
-                    eg = None
-                elif engram_calib_reused_cpu is not None:
-                    eg = engram_calib_reused_cpu[b0:b1].to(device, non_blocking=True)
-                else:
-                    eg = _load_quantized_engram_rows(
-                        layer_idx=layer_idx,
-                        row_ids=engram_calib_row_ids[b0:b1],
-                        bf16_rows=engram_calib_gathered[b0:b1],
-                        engram_format=engram_format,
-                        global_scale=engram_global_scale,
-                        reuse_reader=None,
-                        device=device,
+            next_streams_buckets = [torch.empty_like(hs_b) for hs_b in hidden_streams_buckets]
+            for bi, hs_b in enumerate(hidden_streams_buckets):
+                n_b, s_b = hs_b.shape[0], hs_b.shape[1]
+                mb_b = max(1, (micro_batch_size * 1024) // max(s_b, 1))
+                _, mask_b = calib_buckets[bi]
+                em_b = engram_mask_buckets[bi]
+                eg_reused_b = None
+                if engram_calib_gathered_buckets is not None and engram_calib_row_id_buckets is not None:
+                    if engram_pass_a_reused:
+                        eg_reused_b = engram_calib_gathered_buckets[bi]
+                    elif active_reuse_reader is not None:
+                        eg_reused_b = _load_quantized_engram_rows(
+                            layer_idx=layer_idx,
+                            row_ids=engram_calib_row_id_buckets[bi],
+                            bf16_rows=None,
+                            engram_format=engram_format,
+                            global_scale=engram_global_scale,
+                            reuse_reader=active_reuse_reader,
+                            device=torch.device("cpu"),
+                        )
+                for b0 in range(0, n_b, mb_b):
+                    b1 = min(n_b, b0 + mb_b)
+                    batch_in = hs_b[b0:b1].to(device, non_blocking=True)
+                    if engram_calib_gathered_buckets is None or engram_calib_row_id_buckets is None:
+                        eg = None
+                    elif eg_reused_b is not None:
+                        eg = eg_reused_b[b0:b1].to(device, non_blocking=True)
+                    else:
+                        eg = _load_quantized_engram_rows(
+                            layer_idx=layer_idx,
+                            row_ids=engram_calib_row_id_buckets[bi][b0:b1],
+                            bf16_rows=engram_calib_gathered_buckets[bi][b0:b1],
+                            engram_format=engram_format,
+                            global_scale=engram_global_scale,
+                            reuse_reader=None,
+                            device=device,
+                        )
+                    em = None if engram_calib_gathered_buckets is None else em_b[b0:b1]
+                    batch_out = _forward_decoder_layer(
+                        batch_in,
+                        layer_idx,
+                        text_cfg,
+                        weights,
+                        engram_gathered=eg,
+                        engram_mask=em,
+                        valid_mask=mask_b[b0:b1],
+                        stats=None,
+                        quantized_experts=quantized_experts_gpu,
+                        dequantize_mxfp8_linears=True,
                     )
-                em = None if engram_calib_gathered is None else engram_mask[b0:b1]
-                batch_out = _forward_decoder_layer(
-                    batch_in,
-                    layer_idx,
-                    text_cfg,
-                    weights,
-                    engram_gathered=eg,
-                    engram_mask=em,
-                    stats=None,
-                    quantized_experts=quantized_experts_gpu,
-                    dequantize_mxfp8_linears=True,
-                )
-                next_streams_cpu[b0:b1].copy_(batch_out.cpu())
-                del batch_in, batch_out, eg
-            del engram_calib_reused_cpu
+                    next_streams_buckets[bi][b0:b1].copy_(batch_out.cpu())
+                    del batch_in, batch_out, eg
+                del eg_reused_b
         if quantized_experts_gpu is not None:
             del quantized_experts_gpu
 
-        assert next_streams_cpu is not None
-        hidden_streams_cpu = next_streams_cpu
-        del weights, engram_calib_gathered, engram_eval_bf16, stats
+        assert next_streams_buckets is not None
+        hidden_streams_buckets = next_streams_buckets
+        del weights, engram_calib_gathered_buckets, engram_eval_bf16, stats
         torch.cuda.empty_cache()
 
         elapsed = time.monotonic() - lt0
@@ -2672,17 +3276,17 @@ def quantize_checkpoint(
             f"[layer {layer_idx:02d}/{num_layers - 1}] "
             f"{'indexed' if info['is_indexed'] else 'swa    '} "
             f"{'moe' if info['is_sparse_mlp'] else 'dns'} "
-            f"(zero_hit_experts={zero_hit_experts}) {elapsed:.1f}s{engram_msg}",
+            f"({hit_summary}) {elapsed:.1f}s{engram_msg}",
             flush=True,
         )
 
     if prefetch_pool is not None:
         prefetch_pool.shutdown(wait=True)
 
-    del hidden_streams_cpu, calib_ids, ngram_tokens, engram_mask
+    del hidden_streams_buckets, calib_buckets, ngram_buckets, engram_mask_buckets
     gc.collect()
 
-    # 3. Process non-layer tensors (DFly2 stays BF16 under 'selective' policy; lm_head/norm/hc_head/ViT verbatim).
+    # 3. Process non-layer tensors (DFly2 stays BF16 under 'selective' and 'compact-1m'; lm_head/norm/hc_head/ViT verbatim).
     print(f"[tail] Quantizing/copying {len(non_layer_tensors)} non-layer tensors (DFly2, lm_head, ViT)...", flush=True)
     tail_needed_for_verify = {
         "model.hc_head.hc_head_fn",
@@ -2702,7 +3306,7 @@ def quantize_checkpoint(
                 tensor_cpu = fetched.pop(name)
                 if inline_verify and name in tail_needed_for_verify:
                     verify_head_weights[name] = tensor_cpu.to(device)
-                if _is_mxfp8_linear(name, dense_policy=dense_policy):
+                if _is_mxfp8_linear(name, dense_policy=dense_policy, indexed_layers=indexed_layers):
                     prefix = name[:-7]
                     q, s = quantize_mxfp8_block32(tensor_cpu.to(device))
                     writer.add(f"{prefix}.weight", q)
@@ -2714,7 +3318,7 @@ def quantize_checkpoint(
                 del tensor_cpu
     else:
         for name in non_layer_tensors:
-            if _is_mxfp8_linear(name, dense_policy=dense_policy):
+            if _is_mxfp8_linear(name, dense_policy=dense_policy, indexed_layers=indexed_layers):
                 prefix = name[:-7]
                 tensor = reader.get_tensor(name, device=device)
                 q, s = quantize_mxfp8_block32(tensor)
@@ -3226,15 +3830,21 @@ def main() -> None:
     parser.add_argument("--calib-seq-len", type=int, default=1024)
     parser.add_argument("--micro-batch-size", type=int, default=4)
     parser.add_argument("--calib-file", type=Path, default=None)
-    parser.add_argument("--dense-policy", choices=("selective", "all"), default="selective")
+    parser.add_argument("--dense-policy", choices=("selective", "compact-1m", "all"), default="selective")
     parser.add_argument("--no-gptq", action="store_true", help="Use diagonal-H MSE instead of batched Cholesky GPTQ")
     parser.add_argument("--no-gptq-down-proj", action="store_true", help="Keep diagonal-H MSE on expert down_proj while running GPTQ on gate_proj/up_proj")
     parser.add_argument("--gptq-batch-size", type=int, default=64)
+    parser.add_argument("--gptq-quantized-h2", action="store_true", help="Recompute down_proj Hessian H2 from quantized NVFP4 gate_proj/up_proj activations")
+    parser.add_argument("--gptq-h1-pool-shrink", type=float, default=0.0, help="Adaptive empirical-Bayes shrinkage factor for expert H1 toward layer-pooled H1")
+    parser.add_argument("--gptq-h2-diag-shrink", type=float, default=0.0, help="Adaptive off-diagonal shrinkage factor for expert H2 toward expert-local diag(H2)")
+    parser.add_argument("--gptq-block-actorder", action="store_true", help="Order 16-column hardware blocks by descending Hessian energy before GPTQ")
+    parser.add_argument("--gptq-reselect-scales", action="store_true", help="Select block-16 scales by exact intra-group sequential GPTQ quadratic error")
+    parser.add_argument("--resume", action="store_true", help="Resume from complete shard-*.safetensors layers already written in --output")
     parser.add_argument("--no-propagate-quantized", action="store_true")
     parser.add_argument("--skip-engram-tables", action="store_true")
     parser.add_argument("--engram-format", choices=("fp8", "nvfp4"), default="fp8", help="Engram table format: fp8 (60.8 GiB) or nvfp4 (33.2 GiB, fits in 64 GiB host RAM)")
     parser.add_argument("--repack-engram-nvfp4", action="store_true", help="Replace only the 4 Engram shards in --output with NVFP4_E4M3_GLOBAL from --input/--input-hf")
-    parser.add_argument("--reuse-engram-from", type=Path, default=None, help="Hardlink FP8 Engram shards from an existing quantized checkpoint")
+    parser.add_argument("--reuse-engram-from", type=Path, default=None, help="Hardlink existing FP8 or NVFP4 Engram shards from a previously quantized checkpoint")
     parser.add_argument("--verify", action="store_true", help="Run KL/PPL quality verification after quantizing (runs inline when --input-hf is used)")
     parser.add_argument("--inline-verify", action="store_true", help="Run single-pass lockstep BF16-vs-quant verification during quantization")
     parser.add_argument("--verify-only", action="store_true", help="Only run verification on --input vs --output")
@@ -3285,6 +3895,12 @@ def main() -> None:
             use_gptq=not args.no_gptq,
             gptq_down_proj=not args.no_gptq_down_proj,
             gptq_batch_size=args.gptq_batch_size,
+            gptq_quantized_h2=args.gptq_quantized_h2,
+            gptq_h1_pool_shrink=args.gptq_h1_pool_shrink,
+            gptq_h2_diag_shrink=args.gptq_h2_diag_shrink,
+            gptq_block_actorder=args.gptq_block_actorder,
+            gptq_reselect_scales=args.gptq_reselect_scales,
+            resume=args.resume,
             sync_dir=args.sync_dir,
             move_to_sync_dir=args.move_to_sync_dir,
             inline_verify=use_inline_verify,
