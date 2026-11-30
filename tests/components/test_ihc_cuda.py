@@ -122,9 +122,13 @@ def test_engram_heads(tokens, nvfp4):
         lut = None
         deq = (w.view(torch.float8_e4m3fn).float() *
                torch.exp2(scales.float() - 127).repeat_interleave(32, -1)).bfloat16()
-    ref = _rmsnorm(torch.where(hashes[:, :, None] >= 0, deq, 0), gain, torch.finfo(gain.dtype).eps)
+    eps = torch.finfo(torch.float32).eps
+    masked = torch.where(hashes[:, :, None] >= 0, deq, 0)
+    ref = _rmsnorm(masked, gain, eps)
     actual = _decode_heads(w.flatten(0, 1), scales.flatten(0, 1), hashes, gain, lut, .031)
     torch.testing.assert_close(actual.view_as(ref), ref, atol=0, rtol=0)
+    torch_ref = torch.nn.functional.rms_norm(masked, (d,), None, eps=None) * gain
+    torch.testing.assert_close(actual.view_as(torch_ref), torch_ref, atol=2e-2, rtol=2e-2)
     if tokens == 128:
         hashes[0, 1] = 0
         w[0, 1].zero_()
@@ -141,14 +145,14 @@ def test_engram_gated_mix(rows):
     rng = torch.Generator(device="cuda").manual_seed(825)
     def rand(*shape):
         return torch.randn(shape, dtype=torch.bfloat16, device="cuda", generator=rng)
-    streams, kv = rand(rows, 4, d), rand(rows, 5, d)
+    streams, kv = rand(rows, 4, d) * 0.05, rand(rows, 5, d) * 0.05
     k, v = kv[:, :4], kv[:, 4]
     kg, qg, gamma, scale = rand(4, d), rand(4, d), rand(d), rand(4, d)
     ids = torch.arange(rows, device="cuda") + 1
     ids[:4] = torch.tensor([0, IMAGE_TOKEN, IMAGE_NEWLINE_TOKEN, VIDEO_TOKEN], device="cuda")
     pos = torch.arange(rows, device="cuda")
     pos[4] = -1
-    eps = torch.finfo(streams.dtype).eps
+    eps = torch.finfo(torch.float32).eps
     dot = (_rmsnorm(k, kg, eps).float() * _rmsnorm(streams, qg, eps).float()).sum(-1) * (d ** -.5)
     gate = (dot.abs().clamp_min(1e-6).sqrt() * dot.sign()).sigmoid().bfloat16().unsqueeze(-1)
     main = (_rmsnorm(v, None, eps) * gamma).unsqueeze(1)
@@ -157,6 +161,14 @@ def test_engram_gated_mix(rows):
     ref = streams + torch.where(live[:, None, None], delta, 0)
     actual = _mix_streams(streams, k, v, kg, qg, gamma, scale, pos, ids, 0)
     torch.testing.assert_close(actual, ref, atol=0, rtol=0)
+    # Verify agreement with torch.nn.functional.rms_norm(..., eps=None) at small
+    # activation RMS (~0.05), where a BF16-epsilon floor distorts normalized vectors.
+    f_rms = lambda x, w: torch.nn.functional.rms_norm(x, (d,), None, eps=None) * (1 if w is None else w)
+    t_dot = (f_rms(k, kg).float() * f_rms(streams, qg).float()).sum(-1) * (d ** -.5)
+    t_gate = (t_dot.abs().clamp_min(1e-6).sqrt() * t_dot.sign()).sigmoid().bfloat16().unsqueeze(-1)
+    t_main = (f_rms(v, None) * gamma).unsqueeze(1)
+    t_ref = streams + torch.where(live[:, None, None], t_gate * t_main + t_main * scale, 0)
+    torch.testing.assert_close(actual, t_ref, atol=5e-2, rtol=5e-2)
     if rows == 128:
         _check_capture(lambda x: (_mix_streams(x, k, v, kg, qg, gamma, scale, pos, ids, 0),), (streams,))
 

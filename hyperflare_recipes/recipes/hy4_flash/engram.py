@@ -522,7 +522,9 @@ def _head_kernel(W, Scale, Hash, Gain, Lut, Out, GLOBAL: tl.constexpr, NVFP4: tl
     for level in tl.static_range(5):
         lo, hi = tl.split(tl.permute(tl.reshape(squares, (ROWS, 2, 16 >> level)), (0, 2, 1)))
         squares = lo + hi
-    inv = tl.rsqrt(squares * (1. / D) + 0.0078125)
+    # Match torch.nn.RMSNorm(..., eps=None), which promotes BF16 inputs to FP32
+    # and adds torch.finfo(torch.float32).eps (2**-23).
+    inv = tl.rsqrt(squares * (1. / D) + 1.1920928955078125e-07)
     normalized = (x * inv).to(tl.bfloat16).to(tl.float32)
     gain = tl.load(Gain + (row[:, None] % HEADS) * D + col[None, :], valid, 0).to(tl.float32)
     tl.store(Out + row[:, None] * D + col[None, :], normalized * gain, valid)
@@ -565,7 +567,8 @@ def _bf16(x):
 
 @triton.jit
 def _unit(x, D: tl.constexpr, ROWS: tl.constexpr):
-    return _bf16(x * tl.rsqrt(row_sum_fp32(x * x, D, ROWS) * (1. / D) + 0.0078125))
+    # Match torch.nn.RMSNorm(..., eps=None), which uses torch.finfo(torch.float32).eps (2**-23).
+    return _bf16(x * tl.rsqrt(row_sum_fp32(x * x, D, ROWS) * (1. / D) + 1.1920928955078125e-07))
 
 
 @triton.jit
