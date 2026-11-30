@@ -117,8 +117,8 @@ class ModelWeights:
     ) -> ModelWeights:
         if draft_head_quantization not in (None, "nvfp4", "mxfp8"):
             raise ValueError("Hy4-flash draft head quantization must be None, 'nvfp4', or 'mxfp8'")
-        if online_mxfp8_scope not in ("all", "draft"):
-            raise ValueError("Hy4-flash online MXFP8 scope must be 'all' or 'draft'")
+        if online_mxfp8_scope not in ("all", "draft", "draft-head"):
+            raise ValueError("Hy4-flash online MXFP8 scope must be 'all', 'draft', or 'draft-head'")
         config = ModelConfig.load(manifest.metadata_path, manifest=manifest)
         if dfly:
             if config.draft is None or not any(k.startswith("model.dfly_layers.") for k in manifest.tensors):
@@ -146,7 +146,7 @@ class ModelWeights:
             online_mxfp8=online_mxfp8,
             online_mxfp8_scope=online_mxfp8_scope,
         ) as loader:
-            quantize_head = online_mxfp8 and online_mxfp8_scope == "all"
+            quantize_head = online_mxfp8 and online_mxfp8_scope in ("all", "draft-head")
             embedding, norm = loader.load_tensors(("model.embed_tokens.weight", "model.norm.weight"))
             head_bf16 = loader.load_padded_tensor(
                 "lm_head.weight",
@@ -208,8 +208,8 @@ class Hy4WeightLoader(DirectWeightLoader):
             raise ValueError("Hy4-flash recipe requires TP=1")
         if expert_scale_compression not in (None, "csf"):
             raise ValueError("Hy4-flash expert scale compression must be None or 'csf'")
-        if online_mxfp8_scope not in ("all", "draft"):
-            raise ValueError("Hy4-flash online MXFP8 scope must be 'all' or 'draft'")
+        if online_mxfp8_scope not in ("all", "draft", "draft-head"):
+            raise ValueError("Hy4-flash online MXFP8 scope must be 'all', 'draft', or 'draft-head'")
         self.config = config
         self.shard = shard
         self.dfly = dfly

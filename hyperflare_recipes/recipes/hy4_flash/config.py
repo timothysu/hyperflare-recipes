@@ -40,6 +40,11 @@ IMAGE_NEWLINE_TOKEN = 120121
 VIDEO_TOKEN = 120124
 
 
+def dense_activation_mode(session) -> str:
+    """Retain BF16 activations for dense MXFP8 projections unless quantized activations are requested."""
+    return "quantized" if getattr(session, "native_dense_activations", False) else "a16"
+
+
 @dataclass(frozen=True)
 class DFlyConfig:
     layers: int

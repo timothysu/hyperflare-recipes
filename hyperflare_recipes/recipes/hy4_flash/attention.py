@@ -37,6 +37,7 @@ from .config import (
     SWA_HEADS,
     SWA_WINDOW,
     V_HEAD_DIM,
+    dense_activation_mode,
 )
 from .indexer import IndexScratch, PreparedCompressedIndexer
 from .pool import PAGE_TOKENS, SPARSE_RECORD_BYTES, SWA_RECORD_WIDTH
@@ -281,6 +282,7 @@ class PreparedSparseAttention:
 
         self.fused_gate = bool(weights.get("fused_gate", False))
         self.fused_indexer_projs = bool(weights.get("fused_indexer_projs", False))
+        dense_mode = dense_activation_mode(session)
         qkv_out_dim = _projection_out_features(weights["qkv_a"])
         proj_buf = scratch.projected_view(tokens, qkv_out_dim)
         self.qkv_a = prepare_projection(
@@ -290,7 +292,7 @@ class PreparedSparseAttention:
             session=session,
             name=f"{name}.qkv_a",
             workspace=workspace,
-            activation_mode="auto",
+            activation_mode=dense_mode,
         ).functional(session=session)
         self.q_norm = PreparedRMSNorm(
             proj_buf[:, :Q_LORA_RANK],
@@ -315,7 +317,7 @@ class PreparedSparseAttention:
             session=session,
             name=f"{name}.q_b",
             workspace=workspace,
-            activation_mode="auto",
+            activation_mode=dense_mode,
         ).functional(session=session)
 
         absorb_w, expand_w, batched_cls = split_kv_b_weights(weights["kv_b"], SPARSE_HEADS)
@@ -347,7 +349,7 @@ class PreparedSparseAttention:
                 session=session,
                 name=f"{name}.gate",
                 workspace=workspace,
-                activation_mode="auto",
+                activation_mode=dense_mode,
             ).functional(session=session)
         )
         self.o_proj = prepare_projection(
@@ -357,7 +359,7 @@ class PreparedSparseAttention:
             session=session,
             name=f"{name}.o_proj",
             workspace=workspace,
-            activation_mode="auto",
+            activation_mode=dense_mode,
         ).functional(session=session)
         self.post_proj_norm = (
             PreparedRMSNorm(
@@ -592,6 +594,7 @@ class PreparedSlidingAttention:
             )
 
         self.fused_gate = bool(weights.get("fused_gate", False))
+        dense_mode = dense_activation_mode(session)
         qkv_out_dim = _projection_out_features(weights["qkv_a"])
         proj_buf = scratch.projected_view(tokens, qkv_out_dim)
         self.qkv_a = prepare_projection(
@@ -601,7 +604,7 @@ class PreparedSlidingAttention:
             session=session,
             name=f"{name}.qkv_a",
             workspace=workspace,
-            activation_mode="auto",
+            activation_mode=dense_mode,
         ).functional(session=session)
         self.q_norm = PreparedRMSNorm(
             proj_buf[:, :Q_LORA_RANK],
@@ -626,7 +629,7 @@ class PreparedSlidingAttention:
             session=session,
             name=f"{name}.q_b",
             workspace=workspace,
-            activation_mode="auto",
+            activation_mode=dense_mode,
         ).functional(session=session)
 
         absorb_w, expand_w, batched_cls = split_kv_b_weights(weights["kv_b"], SWA_HEADS)
@@ -689,7 +692,7 @@ class PreparedSlidingAttention:
                 session=session,
                 name=f"{name}.gate",
                 workspace=workspace,
-                activation_mode="auto",
+                activation_mode=dense_mode,
             ).functional(session=session)
         )
         self.o_proj = prepare_projection(
@@ -699,7 +702,7 @@ class PreparedSlidingAttention:
             session=session,
             name=f"{name}.o_proj",
             workspace=workspace,
-            activation_mode="auto",
+            activation_mode=dense_mode,
         ).functional(session=session)
         self.post_proj_norm = (
             PreparedRMSNorm(

@@ -167,10 +167,10 @@ class PreparationConfig(BasePreparationConfig):
             not self.dfly or max(self.speculative_widths, default=1) <= 1
         ):
             raise ValueError("--draft-head-quantization requires enabled learned speculation with positive draft depth")
-        if self.online_mxfp8_scope not in ("all", "draft"):
-            raise ValueError("Hy4-flash online MXFP8 scope must be 'all' or 'draft'")
-        if self.parameters.online_mxfp8.scope not in (None, "all", "draft"):
-            raise ValueError("Hy4-flash online MXFP8 scope must be 'all' or 'draft'")
+        if self.online_mxfp8_scope not in ("all", "draft", "draft-head"):
+            raise ValueError("Hy4-flash online MXFP8 scope must be 'all', 'draft', or 'draft-head'")
+        if self.parameters.online_mxfp8.scope not in (None, "all", "draft", "draft-head"):
+            raise ValueError("Hy4-flash online MXFP8 scope must be 'all', 'draft', or 'draft-head'")
         if self.parameters.online_mxfp8.scope not in (None, "all") and not self.online_mxfp8:
             raise ValueError("--online-mxfp8-scope requires --online-mxfp8")
         if len(self.devices) != 1 or any(type(d) is not int or d < 0 for d in self.devices):
@@ -351,7 +351,7 @@ def prepare_rank(
             identity_payload["online_mxfp8"] = True
             if config.online_mxfp8_scope != "all":
                 identity_payload["online_mxfp8_scope"] = config.online_mxfp8_scope
-            else:
+            if config.online_mxfp8_scope in ("all", "draft-head"):
                 identity_payload["target_head_quantization"] = "mxfp8"
         identity = hashlib.sha256(
             json.dumps(identity_payload, sort_keys=True).encode()

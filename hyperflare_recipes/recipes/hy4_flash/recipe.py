@@ -56,7 +56,7 @@ class Hy4FlashParameters(RecipeParameters):
     online_mxfp8: OnlineMXFP8Parameters = OnlineMXFP8Parameters(
         enabled=True,
         default_scope="all",
-        supported_scopes=("all", "draft"),
+        supported_scopes=("all", "draft", "draft-head"),
         inherit_dflash2_draft_body=False,
     )
     draft_quantization: DraftQuantizationParameters = DraftQuantizationParameters(

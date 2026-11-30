@@ -16,7 +16,7 @@ from hyperflare_recipes.components.moe import PreparedRoutedExperts, PreparedRou
 from hyperflare_recipes.components.rms_norm import PreparedRMSNorm
 from ignition.preparation.tuning import declare
 
-from .config import HIDDEN_SIZE
+from .config import HIDDEN_SIZE, dense_activation_mode
 
 
 @dataclass(frozen=True)
@@ -78,7 +78,7 @@ class PreparedDenseMLP:
             name=f"{name}.mlp",
             workspace=workspace,
             round_silu=False,
-            activation_mode="auto",
+            activation_mode=dense_activation_mode(session),
         ).functional(session=session)
         self.post_norm = (
             PreparedRMSNorm(
@@ -125,9 +125,11 @@ class PreparedLatentMoE:
         from b12x.gemm.blockscaled._linear import MXFP8LinearWeight
 
         use_concurrent = mode in ("decode", "verify") and source.shape[0] <= 2 and workspace.overlap
+        dense_mode = dense_activation_mode(session)
         self._shared_encoded = (
             mode == "prefill"
             and source.shape[0] >= 128
+            and dense_mode == "quantized"
             and isinstance(weights.down_proj, MXFP8LinearWeight)
             and isinstance(weights.shared.gate_up, MXFP8LinearWeight)
         )
@@ -189,7 +191,7 @@ class PreparedLatentMoE:
                 session=session,
                 name=f"{name}.shared.down",
                 workspace=workspace,
-                activation_mode="auto",
+                activation_mode=dense_mode,
             )
             self._shared_inter_shape = tuple(scratch.shared_mlp.intermediate.shape)
             self.shared = None
@@ -201,7 +203,7 @@ class PreparedLatentMoE:
                 session=session,
                 name=f"{name}.pre_expert",
                 workspace=workspace,
-                activation_mode="auto",
+                activation_mode=dense_mode,
             )
             self.shared_gate_up = self.shared_act_plan = self.shared_down = None
             self.shared = PreparedMLP(
@@ -214,7 +216,7 @@ class PreparedLatentMoE:
                 name=f"{name}.shared",
                 workspace=workspace,
                 round_silu=False,
-                activation_mode="auto",
+                activation_mode=dense_mode,
             )
         self.experts = PreparedRoutedExperts(
             scratch.latent_in,
@@ -236,7 +238,7 @@ class PreparedLatentMoE:
             session=session,
             name=f"{name}.post_expert",
             workspace=workspace,
-            activation_mode="auto",
+            activation_mode=dense_mode,
         )
         self.concurrent_shared = None
         if use_concurrent:

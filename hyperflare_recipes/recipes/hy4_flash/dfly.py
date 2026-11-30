@@ -39,6 +39,7 @@ from .config import (
     SPARSE_HEADS,
     VOCABULARY,
     V_HEAD_DIM,
+    dense_activation_mode,
 )
 from .pool import PAGE_TOKENS, SPARSE_RECORD_BYTES, SWA_RECORD_WIDTH
 from .rotary import InterleavedMRoPE
@@ -209,6 +210,7 @@ class PreparedDFlyLayer:
             name=f"{name}.input_norm",
         ).functional()
         a = weights.attention
+        dense_mode = dense_activation_mode(session)
         self.fused_gate = bool(a.get("fused_gate", False))
         proj_buf = scratch.projected_fused if self.fused_gate else scratch.projected
         self.qkv_a = prepare_projection(
@@ -218,7 +220,7 @@ class PreparedDFlyLayer:
             session=session,
             name=f"{name}.qkv_a",
             workspace=workspace,
-            activation_mode="auto",
+            activation_mode=dense_mode,
         ).functional(session=session)
         self.q_norm = PreparedRMSNorm(
             scratch.projected[:, :Q_LORA_RANK],
@@ -243,7 +245,7 @@ class PreparedDFlyLayer:
             session=session,
             name=f"{name}.q_b",
             workspace=workspace,
-            activation_mode="auto",
+            activation_mode=dense_mode,
         ).functional(session=session)
 
         absorb_w, expand_w, batched_cls = split_kv_b_weights(a["kv_b"], SPARSE_HEADS)
@@ -277,7 +279,7 @@ class PreparedDFlyLayer:
                 session=session,
                 name=f"{name}.gate",
                 workspace=workspace,
-                activation_mode="auto",
+                activation_mode=dense_mode,
             ).functional(session=session)
         )
         self.o_proj = prepare_projection(
@@ -287,7 +289,7 @@ class PreparedDFlyLayer:
             session=session,
             name=f"{name}.o_proj",
             workspace=workspace,
-            activation_mode="auto",
+            activation_mode=dense_mode,
         ).functional(session=session)
         self.post_proj_norm = PreparedRMSNorm(
             scratch.o_proj_out,
@@ -350,7 +352,7 @@ class PreparedDFlyLayer:
             name=f"{name}.mlp",
             workspace=workspace,
             round_silu=False,
-            activation_mode="auto",
+            activation_mode=dense_mode,
         ).functional(session=session)
 
     def rebind_pages(self) -> None:
@@ -499,6 +501,7 @@ class PreparedDFlyDraft:
             session=session,
             name=f"{name}.mtp_hnorm",
         ).functional()
+        dense_mode = dense_activation_mode(session)
         self.mtp_eh_proj = prepare_projection(
             self.scratch.mtp_concat,
             draft_w.mtp_eh_proj,
@@ -506,7 +509,7 @@ class PreparedDFlyDraft:
             session=session,
             name=f"{name}.mtp_eh_proj",
             workspace=workspace,
-            activation_mode="auto",
+            activation_mode=dense_mode,
         ).functional(session=session)
         self.mtp_gate = draft_w.mtp_gate
 
@@ -562,7 +565,7 @@ class PreparedDFlyDraft:
             session=session,
             name=f"{name}.hc_gate_up",
             workspace=workspace,
-            activation_mode="auto",
+            activation_mode=dense_mode,
         ).functional(session=session)
         self.hc_down = prepare_projection(
             self.scratch.hc_inter,
@@ -571,7 +574,7 @@ class PreparedDFlyDraft:
             session=session,
             name=f"{name}.hc_down",
             workspace=workspace,
-            activation_mode="auto",
+            activation_mode=dense_mode,
         ).functional(session=session)
 
         draft_head = weights.head if draft_w.draft_head is None else draft_w.draft_head

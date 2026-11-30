@@ -132,7 +132,7 @@ def test_recipe_layout_bytes_match_declared_rank_costs(tmp_path):
     assert RECIPE.parameters.draft_quantization.draft_head_choices == ("nvfp4", "mxfp8")
     assert RECIPE.parameters.online_mxfp8.enabled is True
     assert RECIPE.parameters.online_mxfp8.effective_scope == "all"
-    assert RECIPE.parameters.online_mxfp8.supported_scopes == ("all", "draft")
+    assert RECIPE.parameters.online_mxfp8.supported_scopes == ("all", "draft", "draft-head")
     assert resolve("hy4-flash-nvfp4").recipe is RECIPE
 
 
@@ -159,7 +159,7 @@ def test_draft_head_quantization_config_validation():
             )
         )
 
-    for scope in ("all", "draft"):
+    for scope in ("all", "draft", "draft-head"):
         cfg = PreparationConfig(
             parameters=replace(base, online_mxfp8=replace(base.online_mxfp8, enabled=True, scope=scope))
         )
@@ -998,3 +998,12 @@ def test_dfly_speculative_round_uses_validated_state_rows_and_width_one_lengths(
     rnd.operations = (_Target(1), (), _Verify(), _commit)
     rnd()
     assert captured["decoder_lengths"].tolist() == [0, 1]
+
+
+def test_dense_activation_mode_defaults_to_a16_and_honors_native_flag():
+    from types import SimpleNamespace
+    from hyperflare_recipes.recipes.hy4_flash.config import dense_activation_mode
+
+    assert dense_activation_mode(SimpleNamespace()) == "a16"
+    assert dense_activation_mode(SimpleNamespace(native_dense_activations=False)) == "a16"
+    assert dense_activation_mode(SimpleNamespace(native_dense_activations=True)) == "quantized"

@@ -43,6 +43,7 @@ from .config import (
     IMAGE_TOKEN,
     VIDEO_TOKEN,
     VOCABULARY,
+    dense_activation_mode,
 )
 
 ENGRAM_FP8_SCALE_BLOCK = 32
@@ -655,6 +656,7 @@ class PreparedEngram:
         self.head_norms = persistent_copy(
             torch.stack([weights[f"lookup_per_head_norms.{h}"] for h in range(ENGRAM_HEADS)], dim=0)
         )  # [16, 96]
+        dense_mode = dense_activation_mode(session)
         if "kv_proj" in weights:
             self.kv_proj = prepare_projection(
                 scratch.embeddings,
@@ -664,7 +666,7 @@ class PreparedEngram:
                 session=session,
                 name=f"{name}.kv_proj",
                 workspace=workspace,
-                activation_mode="auto",
+                activation_mode=dense_mode,
             ).functional(session=session)
             self.key_projs = None
             self.value_proj = None
@@ -679,7 +681,7 @@ class PreparedEngram:
                     session=session,
                     name=f"{name}.key_proj{hc}",
                     workspace=workspace,
-                    activation_mode="auto",
+                    activation_mode=dense_mode,
                 ).functional(session=session)
                 for hc in range(HC_MULT)
             )
@@ -691,7 +693,7 @@ class PreparedEngram:
                 session=session,
                 name=f"{name}.value_proj",
                 workspace=workspace,
-                activation_mode="auto",
+                activation_mode=dense_mode,
             ).functional(session=session)
         self.norm_keys = persistent_copy(
             torch.stack([weights[f"norm_key.{hc}"] for hc in range(HC_MULT)], dim=0)

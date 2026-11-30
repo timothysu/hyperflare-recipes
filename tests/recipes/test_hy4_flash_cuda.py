@@ -2065,3 +2065,76 @@ def test_mxfp8_target_head_and_prompt_scoring_cuda():
         assert float((ref_top1_lp - actual_top1_ref_lp).abs().max()) < 0.02
 
 
+@torch.no_grad()
+def test_dense_mxfp8_defaults_to_a16_at_prefill_width_cuda(tmp_path):
+    """Verify Hy4-flash dense MXFP8 projections stay A16 at prefill width unless --native-dense-activations is set."""
+    from b12x.preparation.types import require_prepared
+    from hyperflare_recipes.components.weights import MLPWeights, quantize_bf16_linear_as_mxfp8
+    from hyperflare_recipes.recipes.hy4_flash.weights import DenseMLPWeights
+
+    device = torch.device("cuda:0")
+    cfg = _synthetic_config(tmp_path)
+    rotary = InterleavedMRoPE(cfg, device)
+    bf16_attn = _random_attention_weights(SWA_HEADS, device, seed=6101)
+    mx_attn = dict(bf16_attn)
+    mx_attn["qkv_a"] = quantize_bf16_linear_as_mxfp8(
+        torch.cat((bf16_attn["qkv_a"], bf16_attn["gate"]), dim=0), retain_scale_rows=False
+    )
+    mx_attn["gate"] = None
+    mx_attn["fused_gate"] = True
+    mx_attn["q_b"] = quantize_bf16_linear_as_mxfp8(bf16_attn["q_b"], retain_scale_rows=False)
+    mx_attn["o_proj"] = quantize_bf16_linear_as_mxfp8(bf16_attn["o_proj"], retain_scale_rows=False)
+
+    gen = torch.Generator(device=device).manual_seed(6102)
+    bf16_gu = (torch.randn(2 * 1536, HIDDEN_SIZE, generator=gen, device=device) * 0.03).to(torch.bfloat16)
+    bf16_dn = (torch.randn(HIDDEN_SIZE, 1536, generator=gen, device=device) * 0.03).to(torch.bfloat16)
+    mx_mlp = DenseMLPWeights(
+        mlp=MLPWeights(
+            quantize_bf16_linear_as_mxfp8(bf16_gu, retain_scale_rows=False),
+            quantize_bf16_linear_as_mxfp8(bf16_dn, retain_scale_rows=False),
+        ),
+        post_fc2_norm=torch.ones(HIDDEN_SIZE, dtype=torch.bfloat16, device=device),
+    )
+
+    tokens = 256
+    x = (torch.randn(tokens, HIDDEN_SIZE, generator=gen, device=device) * 0.25).to(torch.bfloat16)
+    pool = ContinuationPool.allocate(cfg, 2, 2, device, dfly=False)
+    attn_scratch = AttentionScratch.allocate(tokens, 1, tokens, device)
+    moe_scratch = MoEScratch.allocate(tokens, device, dense_width=1536)
+    meta = _single_request_metadata(list(range(tokens)), start=0, state_row=1, pages=2, device=device)
+
+    for native, expected_mode in ((False, "a16"), (True, "quantized")):
+        arena = ScratchArena(device)
+        with RecordedPreparationSession(
+            device=device,
+            checkpoint=f"hy4-dense-mode-{expected_mode}",
+            workload_schema="dense-mode",
+            numerical_policy="default",
+            autotune_effort="off",
+            native_dense_activations=native,
+        ) as session:
+            session.register_scratch(arena)
+            attn = PreparedSlidingAttention(
+                2, mx_attn, x, attn_scratch, meta, pool, rotary,
+                mode="prefill", eps=1e-5, session=session, name=f"swa_{expected_mode}", workspace=arena,
+            )
+            mlp = PreparedDenseMLP(
+                mx_mlp, x, moe_scratch, eps=1e-5, session=session, name=f"mlp_{expected_mode}", workspace=arena,
+            )
+            session.tune()
+            for proj, src in (
+                (attn.qkv_a, x),
+                (attn.q_b, attn_scratch.q_resid),
+                (attn.o_proj, attn_scratch.expanded_swa.view(tokens, -1)),
+                (mlp.mlp.up_projection, x),
+                (mlp.mlp.down_projection, moe_scratch.dense_mlp.intermediate),
+            ):
+                assert proj.activation_mode == expected_mode
+                state = require_prepared(proj.plan, "gemm.blockscaled_precision", device)
+                if hasattr(state, "resolve"):
+                    state = state.resolve(src)
+                assert state.config.mode == expected_mode, (proj.activation_mode, state.config.mode)
+            pool.clear_for_preparation()
+            out_a, _, _ = attn(x, meta)
+            out_m = mlp(x)
+            assert torch.isfinite(out_a).all() and torch.isfinite(out_m).all()
