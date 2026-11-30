@@ -244,10 +244,16 @@ def test_kimi_text_only_zero_image_capacity_passes_native_contract_validation(la
 
 
 def test_hy4_flash_text_only_passes_native_contract_validation():
+    from dataclasses import replace
     import flare_heliopause
+    from hyperflare_recipes.recipes.hy4_flash.recipe import RECIPE
 
+    params = replace(
+        RECIPE.parameters,
+        vision=replace(RECIPE.parameters.vision, language_model_only=True),
+    )
     config, contract, manifest = _recipe_metadata(
-        "hy4_flash", config_options=dict(language_model_only=True)
+        "hy4_flash", config_options=dict(parameters=params)
     )
     assert config.language_model_only is True
     assert contract["vision"] == dict(
