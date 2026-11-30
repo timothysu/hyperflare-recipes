@@ -644,13 +644,18 @@ class PreparedEngram:
         self.scales_buf = inp.scales[: tokens * ENGRAM_HEADS]
         self.hashes_buf = inp.hashes[:tokens]
         self.event_handle = inp.ready.cuda_event
+        from hyperflare_recipes.components.collectives import readiness_barrier
+
         self.wait = PreparedReadinessWait(
             inp.timings,
             inp.interval,
-            runtime=tables.readiness_runtime,
-            session=session,
-            coordinator=coordinator,
-            name=f"{name}.readiness",
+            barrier=readiness_barrier(
+                source.device,
+                runtime=tables.readiness_runtime,
+                session=session,
+                coordinator=coordinator,
+                name=f"{name}.readiness",
+            ),
         ).functional(session=session)
 
         self.head_norms = persistent_copy(
