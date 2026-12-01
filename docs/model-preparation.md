@@ -1886,6 +1886,51 @@ top-p 0.95, and top-k 64.
 .venv/bin/ignition export gemma-4-12b --gpus 0
 ```
 
+## Hy4-flash
+
+`hy4-flash-nvfp4` prepares `timbuksu/Hy4-flash-NVFP4-FLARE-src` (revision
+`f3c5387d03d13b54d5eb1aa9efc09af0da60b0d5`, derived from `tencent/Hy4-flash`,
+42 layers with 12 sparse C4-indexed GLM_NSA layers, 30 sliding-window-512 BF16
+MLA layers, 4 host-resident 4-bit `NVFP4_E4M3_GLOBAL` Engram tables, 4-stream
+iHC, LatentMoE with 512 stacked NVFP4 experts, `compact-1m` pre-quantized MXFP8
+dense projections with high-sensitivity projections kept in BF16, 5-layer
+KV-share/index-share DFly2 speculation, and 27-layer BF16 SigLIP2 vision
+encoder) at TP=1 on a single 96 GiB SM120 GPU with 64 GiB+ host RAM
+(1,048,576-token native context).
+
+This recipe requires the companion `NVIDIA/hyperflare-inference` core changes
+(generalized Engram widths/order-3 hashing, Jinja `str.format`,
+`HyThink`/`HyArgumentTags` output parsers and strict tool grammar, and
+`RowNewline` image profile/layout). After those changes merge and `uv.lock` is
+refreshed, export and serve with:
+
+```sh
+.venv/bin/ignition export hy4-flash-nvfp4 --gpus 0 \
+  --online-mxfp8 --online-mxfp8-scope draft-head
+.venv/bin/ignition convert CACHE_ENTRY --form packed --output hy4-flash.safetensors
+flare run hy4-flash.safetensors --gpus 0 --embedding-table-storage ram
+```
+
+Pass `--language-model-only` to omit the vision tower and serve text-only cores,
+`--no-mtp` to omit DFly2 speculation, or omit `--online-mxfp8` to preserve
+checkpoint precision verbatim. With `--online-mxfp8`, the default scope is
+`draft-head` (converting DFly2 draft projections and `lm_head` to MXFP8 while
+preserving the checkpoint's high-sensitivity BF16 backbone projections);
+`--online-mxfp8-scope draft` converts only the draft layers, and
+`--online-mxfp8-scope all` converts all remaining eligible BF16 dense
+projections and `lm_head`. Video inputs are rejected by the frontend contract.
+
+Qualification: CPU unit, frontend parity, and native-contract checks pass
+against the companion core branch. Earlier SM120 runs exported and served
+signed 84-graph and 99-graph TP1 cores with `1,038,848` KV tokens (`86.14 GiB`
+loaded GPU footprint under CSF + `draft-head`), live SigLIP2 vision, tool
+calls, 5,991-token recall, concurrent decode, and prefix-cache logprob parity,
+while `test_hy4_flash_cuda.py` had one open batch-4 layer-1 MoE router-parity
+failure (`0.03194` vs `0.01`) and two geometry tests lacked the `qualification`
+Heliopause feature. Clean locked-install export, final-tip SM120 serving,
+per-mode byte measurements, and full CUDA parity qualification remain open
+(tracked in [docs/TODO.txt](TODO.txt)).
+
 ## Storage and graph capacities
 
 Gemma 4 and Muse Spark default to four concurrent requests. Gemma 4's speculative

@@ -432,3 +432,27 @@
     Its `PreparedDraft` attaches `selector = round_combined_logits`, which is
     rejected by pre-sliced draft logit indexing until selector-aware slicing
     is implemented and qualified on MiniMax M3 checkpoints.
+
+[ ] Refresh uv.lock (`uv lock --upgrade-package ignition --upgrade-package flare-heliopause`)
+    after the companion NVIDIA/hyperflare-inference Hy4-flash core changes
+    (generalized Engram widths/3-gram hashing, Jinja str.format,
+    HyThink/HyArgumentTags parsers and strict grammar, RowNewline image profile)
+    merge to main, then qualify `hy4-flash-nvfp4` from an empty cache and clean
+    locked install.
+
+[ ] Qualify Hy4-flash (`hy4_flash`) at final branch tip on SM120 (96 GiB
+    Blackwell) against `timbuksu/Hy4-flash-NVFP4-FLARE-src`
+    (`f3c5387d03d13b54d5eb1aa9efc09af0da60b0d5`): export multimodal and
+    `--language-model-only` cores at checkpoint precision and with
+    `--online-mxfp8` (`draft-head`, `draft`, and `all`), measure exact per-mode
+    `device_bytes`, `draft_bytes`, and `scale_compressed_device_bytes` for
+    `recipe.py`, serve under `flare run`, verify speculative verify mode with
+    partial acceptance, `PreparedRingCommit`, DFly2 logical-index resolution
+    across prefix-cache restore/preemption, and multimodal prompt logprobs and
+    image-to-text Engram boundaries, run geometry tests with Heliopause built
+    with the `qualification` feature, and update
+    `test_real_checkpoint_multistream_layers_b1_vs_b2_b4_b8_cuda` to separate
+    per-layer MoE/router parity from multi-layer upstream tie-flip sensitivity.
+
+[ ] Obtain a maintainer decision on hosting the Hy4-flash NVFP4 checkpoint under
+    an organization namespace instead of `timbuksu/Hy4-flash-NVFP4-FLARE-src`.
