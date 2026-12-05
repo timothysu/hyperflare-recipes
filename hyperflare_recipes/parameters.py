@@ -572,3 +572,134 @@ class TieredMoeOffloadParameters(ParameterGroup):
         if not self.enabled:
             return []
         return [f"tiered MoE offload ({self.resolved_predictor_mode()})"]
+
+
+@dataclass(frozen=True)
+class FlashHeadParameters(ParameterGroup):
+    """Clustered multi-probe FlashHead vocabulary projection for learned draft heads."""
+
+    manifest_prefix: ClassVar[str | None] = "speculation"
+    dict_section: ClassVar[str | None] = "speculation"
+    default_group: ClassVar[str | None] = "advanced options"
+
+    enabled: bool = param(
+        False,
+        flag="--flash-head",
+        manifest_key="flash_head",
+        dict_key="flash_head",
+        scope=ParameterScope.DRAFT_WEIGHT,
+        requires_speculation=True,
+        default_label="disabled",
+        help="use FlashHead clustered multi-probe retrieval for MTP draft vocabulary projection;"
+             " target verification retains the full BF16 head",
+    )
+    cluster_size: int = param(
+        128,
+        flag="--flash-head-cluster-size",
+        metavar="N",
+        value_type=int,
+        min_value=16,
+        max_value=4096,
+        multiple_of=16,
+        manifest_key="flash_head_cluster_size",
+        dict_key="flash_head_cluster_size",
+        scope=ParameterScope.DRAFT_WEIGHT,
+        requires_speculation=True,
+        default_label="128",
+        help="balanced token count per FlashHead vocabulary cluster (multiple of 16)",
+    )
+    probes: int = param(
+        64,
+        flag="--flash-head-probes",
+        metavar="N",
+        value_type=int,
+        min_value=1,
+        max_value=512,
+        manifest_key="flash_head_probes",
+        dict_key="flash_head_probes",
+        scope=ParameterScope.DRAFT_WEIGHT,
+        requires_speculation=True,
+        default_label="64",
+        help="total vocabulary clusters probed per draft token across all ranks",
+    )
+    precision: str = param(
+        "fp8",
+        flag="--flash-head-precision",
+        metavar="DTYPE",
+        choices=("fp8", "bf16"),
+        manifest_key="flash_head_precision",
+        dict_key="flash_head_precision",
+        scope=ParameterScope.DRAFT_WEIGHT,
+        requires_speculation=True,
+        default_label="fp8",
+        help="storage precision for clustered FlashHead draft weights (row-scaled FP8 E4M3 or BF16)",
+    )
+    supported_methods: tuple[str, ...] = ("mtp",)
+
+    def validate(self, context: ParameterContext) -> None:
+        super().validate(context)
+        sub_flags = ("--flash-head-cluster-size", "--flash-head-probes", "--flash-head-precision")
+        if not self.enabled:
+            if (
+                self.cluster_size != 128
+                or self.probes != 64
+                or self.precision != "fp8"
+                or any(flag in context.explicit_flags for flag in sub_flags)
+            ):
+                raise UsageError(
+                    "--flash-head-cluster-size, --flash-head-probes, and --flash-head-precision require --flash-head"
+                )
+            return
+        root = context.root
+        spec = None if root is None else root.speculation
+        if spec is None or spec.draft_tokens < 1:
+            raise UsageError("--flash-head requires positive learned draft depth")
+        method = spec.method or "mtp"
+        if method not in self.supported_methods:
+            methods = " or ".join(self.supported_methods)
+            raise UsageError(f"--flash-head requires --speculative-method {methods}")
+        if type(self.cluster_size) is not int or not 16 <= self.cluster_size <= 4096 or self.cluster_size % 16:
+            raise UsageError("--flash-head-cluster-size must be a multiple of 16 in [16, 4096]")
+        if type(self.probes) is not int or not 1 <= self.probes <= 512:
+            raise UsageError("--flash-head-probes must be an integer in [1, 512]")
+        if self.precision not in ("fp8", "bf16"):
+            raise UsageError("--flash-head-precision must be fp8 or bf16")
+
+    def manifest_parameters(self, context: ParameterContext) -> list[tuple[str, ParameterScope, Any]]:
+        if not self.enabled:
+            return []
+        return [
+            ("speculation.flash_head", ParameterScope.DRAFT_WEIGHT, True),
+            ("speculation.flash_head_cluster_size", ParameterScope.DRAFT_WEIGHT, int(self.cluster_size)),
+            ("speculation.flash_head_probes", ParameterScope.DRAFT_WEIGHT, int(self.probes)),
+            ("speculation.flash_head_precision", ParameterScope.DRAFT_WEIGHT, self.precision),
+        ]
+
+    def reproduction_args(self, context: ParameterContext) -> list[str]:
+        if not self.enabled:
+            return []
+        args = ["--flash-head"]
+        if self.cluster_size != 128:
+            args.extend(["--flash-head-cluster-size", str(self.cluster_size)])
+        if self.probes != 64:
+            args.extend(["--flash-head-probes", str(self.probes)])
+        if self.precision != "fp8":
+            args.extend(["--flash-head-precision", self.precision])
+        return args
+
+    def to_dict(self, context: ParameterContext | None = None) -> dict[str, Any]:
+        if not self.enabled:
+            return {}
+        return {
+            "speculation": {
+                "flash_head": True,
+                "flash_head_cluster_size": int(self.cluster_size),
+                "flash_head_probes": int(self.probes),
+                "flash_head_precision": self.precision,
+            }
+        }
+
+    def status_parts(self, context: ParameterContext) -> list[str]:
+        if not self.enabled:
+            return []
+        return [f"FlashHead {self.precision.upper()} ({self.probes}x{self.cluster_size})"]

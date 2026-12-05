@@ -131,8 +131,13 @@ def _select_and_sample(Candidates, Selected, Probabilities, Valid, TopK, TopP, P
 
     # Top-k keeps every candidate tied with the k-th score.
     # Triton tl.max drops NaNs by default; detect NaN explicitly so invalid scores fail row validation.
-    pivot_nan = tl.max(((rank == top_k - 1) & (scores != scores)).to(tl.int32), 0)
-    pivot = tl.where(pivot_nan != 0, float("nan"), tl.max(tl.where(rank == top_k - 1, scores, -float("inf")), 0))
+    # When fewer than top_k candidates are present (e.g., padded sparse pools), keep all finite entries.
+    pivot_nan = tl.max(((rank == top_k - 1) & present & (scores != scores)).to(tl.int32), 0)
+    pivot = tl.where(
+        pivot_nan != 0,
+        float("nan"),
+        tl.max(tl.where((rank == top_k - 1) & present, scores, -float("inf")), 0),
+    )
     kept = finite & (scores >= pivot)
     maximum = tl.max(tl.where(kept, scores, -float("inf")), 0)
     weights = tl.where(kept, tl.exp(scores - maximum), 0.)
@@ -393,6 +398,68 @@ def _draft_shortlist_score_candidates(
     tl.store(LocalCandidates + row * POOL + index, tl.where(present, keys, -9223372036854775808))
 
 
+@triton.jit(do_not_specialize=["candidate_stride", "score_stride", "id_stride"])
+def _draft_sparse_score_candidates(
+    SparseScores, SparseIds, Histogram, PrefixIds, Slots, Params, GrammarMask, GrammarEnabled,
+    TopK, LocalCandidates, BlockMax, hist_stride, mask_stride, candidate_stride, score_stride,
+    id_stride, CAPACITY: tl.constexpr, V: tl.constexpr, M: tl.constexpr, PREFIX: tl.constexpr,
+    BLOCK: tl.constexpr, BLOCKS: tl.constexpr, K: tl.constexpr,
+):
+    """Score a bounded set of unique candidate tokens without scanning the full vocabulary."""
+    row, block = tl.program_id(0), tl.program_id(1)
+    pos = block * BLOCK + tl.arange(0, BLOCK)
+    in_range = pos < M
+    token = tl.load(SparseIds + row * id_stride + pos, mask=in_range, other=-1).to(tl.int64)
+    inside = in_range & (token >= 0) & (token < V)
+    safe_token = tl.where(inside, token, 0)
+    score = tl.load(SparseScores + row * score_stride + pos, mask=inside, other=-float("inf")).to(tl.float32)
+
+    safe = tl.minimum(tl.maximum(tl.load(Slots + row).to(tl.int64), 0), CAPACITY - 1)
+    temperature = tl.load(Params + safe * 6)
+    repetition = tl.load(Params + safe * 6 + 3)
+    presence = tl.load(Params + safe * 6 + 4)
+    frequency = tl.load(Params + safe * 6 + 5)
+    neutral = ((repetition == 1.) & (presence.to(tl.int32, bitcast=True) == 0)
+        & (frequency.to(tl.int32, bitcast=True) == 0))
+    if not neutral:
+        count = tl.load(Histogram + safe * hist_stride + safe_token, mask=inside, other=0)
+        for index in tl.static_range(PREFIX):
+            draft = tl.load(PrefixIds + row * candidate_stride + index)
+            count += ((safe_token == draft) & (draft >= 0) & (draft < V)).to(tl.int32)
+        adjusted = tl.where(score > 0, tl.math.div_rn(score, repetition), score * repetition)
+        score = tl.where(count > 0, adjusted, score)
+        score = score - (count > 0).to(tl.float32) * presence - count.to(tl.float32) * frequency
+    score = tl.math.div_rn(score, tl.where(temperature > 0, temperature, 1.))
+    if tl.load(GrammarEnabled + safe) != 0:
+        word = tl.load(GrammarMask + safe * mask_stride + safe_token // 32, mask=inside, other=0)
+        score = tl.where(((word >> (safe_token % 32)) & 1) != 0, score, -float("inf"))
+    score = tl.where(inside, score, -float("inf"))
+
+    has_nan = tl.max((inside & (score != score)).to(tl.int32), 0)
+    block_max = tl.where(has_nan != 0, float("nan"), tl.max(tl.where(inside, score, -float("inf")), 0))
+    tl.store(BlockMax + row * BLOCKS + block, block_max)
+
+    top_k = tl.load(TopK + safe)
+    k = tl.minimum(tl.maximum(tl.where(top_k > 0, top_k, V), 1), K)
+    ordered = tl.where(inside, _orderable(score), -2147483648)
+    position, take, count = _candidate_positions(ordered, _kth_largest(ordered, k), inside, K)
+    keys = (ordered.to(tl.int64) << 32) | (2147483647 - safe_token).to(tl.int64)
+    base = LocalCandidates + (row * BLOCKS + block) * K
+    slots = tl.arange(0, K)
+    tl.store(base + slots, tl.full((K,), -9223372036854775808, tl.int64), slots >= count)
+    tl.store(base + position, keys, take)
+
+
+def _sparse_block_size(candidates: int) -> int:
+    if candidates <= 512:
+        return triton.next_power_of_2(max(candidates, 64))
+    if candidates <= 32768:
+        return 1024
+    if candidates <= 65536:
+        return 2048
+    return 4096
+
+
 _SCORE_BLOCK = BLOCK
 
 
@@ -419,10 +486,24 @@ class PreparedDraftProposal:
         self._candidate_source = self.candidates
         self._candidate_geometry = (self.blocks, pool, DRAFT_CANDIDATES, capacity)
         self._shortlist_args = None
+        self._sparse_zero_dense = False
         self._grids = ((rows, self.blocks, 1), (rows, 1, 1))
         self._kernels = None
         self._support = None
         self._write_dense = True
+
+    def bind_sparse_candidates(self, candidates, blocks):
+        if self._kernels is not None:
+            raise RuntimeError("sparse draft candidates must be bound before prepare()")
+        rows = self._block_args[0].shape[0]
+        shape = (rows, blocks, DRAFT_CANDIDATES)
+        if (candidates.shape != shape or candidates.dtype != torch.int64
+                or candidates.device != self.selected.device or not candidates.is_contiguous()):
+            raise ValueError("sparse draft candidate scratch requires contiguous Int64 storage")
+        pool = triton.next_power_of_2(blocks * DRAFT_CANDIDATES)
+        self._candidate_source = candidates
+        self._candidate_geometry = (blocks, pool, DRAFT_CANDIDATES, self._candidate_geometry[-1])
+        self._sparse_zero_dense = True
 
     def bind_shortlist(self, ids, candidates):
         if self._kernels is not None:
@@ -476,7 +557,7 @@ class PreparedDraftProposal:
     def __call__(self):
         if self._kernels is None:
             raise RuntimeError("draft proposal prepare() must complete before capture")
-        if self._shortlist_args is not None and self._write_dense:
+        if (self._shortlist_args is not None or self._sparse_zero_dense) and self._write_dense:
             self._block_args[1].zero_()
         for kernel in self._kernels:
             kernel()
@@ -520,9 +601,45 @@ class PreparedDraftDistribution(PreparedSpeculativeDistributions):
         self.has_source_logits = False
         self.source_shortlist_scores = None
         self.has_shortlist_scores = False
+        self.source_sparse_scores = None
+        self.source_sparse_ids = None
+        self.has_sparse_logits = False
+        self._sparse_block = None
+        self._sparse_blocks = None
+        self.sparse_block_max = None
+        self.sparse_candidates = None
         self._shortlist_score_kernel = None
+        self._sparse_kernels = None
         self._candidate_kernels = None
         self._restore_support = None
+
+    def bind_sparse_logits(self, scores, ids):
+        """Score and sample from arbitrary-size unique sparse candidate logits and token IDs."""
+        if (self._prepared or self.source_logits is not None or self.source_shortlist_scores is not None
+                or self.proposal._shortlist_args is not None or self.source_sparse_scores is not None):
+            raise RuntimeError("sparse draft logits must be bound before preparation without other sources")
+        rows = self.logits.shape[0]
+        if (scores.ndim != 2 or scores.shape[0] != rows or scores.shape[1] < 1
+                or scores.dtype != torch.float32 or scores.device != self.logits.device
+                or scores.stride(-1) != 1 or ids.shape != scores.shape
+                or ids.dtype not in (torch.int32, torch.int64) or ids.device != scores.device
+                or ids.stride(-1) != 1):
+            raise ValueError("sparse draft logits require matching FP32 scores and Int32/Int64 IDs")
+        block = _sparse_block_size(scores.shape[1])
+        blocks = triton.cdiv(scores.shape[1], block)
+        self._sparse_block = block
+        self._sparse_blocks = blocks
+        self.sparse_block_max = torch.empty((rows, blocks), dtype=torch.float32, device=scores.device)
+        self.sparse_candidates = torch.empty((rows, blocks, DRAFT_CANDIDATES), dtype=torch.int64, device=scores.device)
+        self.layout = {
+            **self.layout,
+            "sparse_block_max": ((rows, blocks), torch.float32),
+            "sparse_candidates": ((rows, blocks, DRAFT_CANDIDATES), torch.int64),
+        }
+        self.proposal.bind_sparse_candidates(self.sparse_candidates, blocks)
+        self.source_sparse_scores = scores
+        self.source_sparse_ids = ids
+        self.has_sparse_logits = True
 
     def bind_shortlist(self, ids):
         """Bind unique IDs covering every logit other than negative infinity."""
@@ -593,6 +710,35 @@ class PreparedDraftDistribution(PreparedSpeculativeDistributions):
         state = self.state
         batch, _, vocab = self.logits.shape
         blocks = self.block_max.shape[1]
+        if self.source_sparse_scores is not None:
+            sparse_blocks = self._sparse_blocks
+            self._score_kernels = ()
+            self._sparse_kernels = (
+                prepare_triton(_draft_sparse_score_candidates, (
+                    self.source_sparse_scores, self.source_sparse_ids, state.histogram, self.candidates,
+                    self.slots, state.parameters, state.grammar_mask, state.grammar_enabled,
+                    state.top_k, self.sparse_candidates, self.sparse_block_max,
+                    state.histogram.stride(0), state.grammar_mask.stride(0), self.candidates.stride(0),
+                    self.source_sparse_scores.stride(0), self.source_sparse_ids.stride(0),
+                ), (batch, sparse_blocks, 1), CAPACITY=state.capacity, V=vocab,
+                    M=self.source_sparse_scores.shape[1], PREFIX=self.prefix_offset,
+                    BLOCK=self._sparse_block, BLOCKS=sparse_blocks, K=DRAFT_CANDIDATES,
+                    num_warps=4, enable_fp_fusion=False),
+                prepare_triton(_draft_scores_finish, (
+                    self.sparse_block_max, self.candidates, self.slots, self.generations, self.live_rows,
+                    state.generation, state.status, state.top_k, state.parameters, self.maximum, self.valid,
+                    self.packed_top_k, self.packed_top_p, self.candidates.stride(0),
+                ), (batch, 1, 1), CAPACITY=state.capacity, BATCH=batch, V=vocab, PREFIX=self.prefix_offset,
+                    BLOCKS=sparse_blocks, BLOCK_COUNT=triton.next_power_of_2(sparse_blocks),
+                    RUNNING=RUNNING, num_warps=1),
+            )
+            self._prepared = True
+            for kernel in self._sparse_kernels:
+                kernel()
+            self.proposal.prepare(candidates_prepared=True)
+            if self.broadcast is not None:
+                self._prepare_support_restore()
+            return
         if self.source_shortlist_scores is not None:
             shortlist_ids = self.proposal._shortlist_args[1]
             self._score_kernels = ()
@@ -662,9 +808,13 @@ class PreparedDraftDistribution(PreparedSpeculativeDistributions):
             scratch[id(self.source_logits)] = "source_logits"
         if self.source_shortlist_scores is not None:
             scratch[id(self.source_shortlist_scores)] = "shortlist_scores"
+        if self.source_sparse_scores is not None:
+            scratch[id(self.source_sparse_scores)] = "sparse_scores"
+        if self.source_sparse_ids is not None:
+            scratch[id(self.source_sparse_ids)] = "sparse_ids"
         if self.proposal._shortlist_args is not None:
             scratch[id(self.proposal._shortlist_args[1])] = "shortlist_ids"
-        kernels = (*self._score_kernels, *(self._candidate_kernels or ()),
+        kernels = (*self._score_kernels, *(self._candidate_kernels or ()), *(self._sparse_kernels or ()),
                    *((self._shortlist_score_kernel,) if self._shortlist_score_kernel is not None else ()),
                    *self.proposal._kernels, *((self._restore_support,) if self._restore_support is not None else ()))
         seen = set()
@@ -677,6 +827,7 @@ class PreparedDraftDistribution(PreparedSpeculativeDistributions):
             slots = {index for index, _ in kernel.scratch_slots}
             kernel.args = tuple(None if index in slots else value for index, value in enumerate(kernel.args))
         self._runtime_shortlist = self.proposal._shortlist_args is not None
+        self._runtime_sparse = self._sparse_kernels is not None
         self._write_dense = self.proposal._write_dense
         self.proposal._block_args = None
         self.proposal._select_args = None
@@ -692,6 +843,8 @@ class PreparedDraftDistribution(PreparedSpeculativeDistributions):
         self.logits = None
         self.source_logits = None
         self.source_shortlist_scores = None
+        self.source_sparse_scores = None
+        self.source_sparse_ids = None
 
     def functional(self, *, session=None, dynamic_inputs=False):
         if getattr(self, "_functional", False):
@@ -716,6 +869,9 @@ class PreparedDraftDistribution(PreparedSpeculativeDistributions):
                 0: "shortlist_scores", 1: "shortlist_ids", 3: "candidates",
                 14: "maximum", 15: "valid", 16: "packed_top_k", 17: "packed_top_p",
             })
+        if self._sparse_kernels is not None:
+            runtime_slots(self._sparse_kernels[0], {0: "sparse_scores", 1: "sparse_ids", 3: "candidates"})
+            runtime_slots(self._sparse_kernels[1], {1: "candidates", 10: "valid"})
         if self._candidate_kernels is not None:
             runtime_slots(self._candidate_kernels[0], {
                 1: "source_bias" if self.source_bias is not None else "source_logits",
@@ -727,6 +883,9 @@ class PreparedDraftDistribution(PreparedSpeculativeDistributions):
                 runtime_slots(self._score_kernels[1], {2: "slots", 3: "generations", 4: "live_rows"})
             if self._shortlist_score_kernel is not None:
                 runtime_slots(self._shortlist_score_kernel, {4: "slots", 5: "generations", 6: "live_rows"})
+            if self._sparse_kernels is not None:
+                runtime_slots(self._sparse_kernels[0], {4: "slots"})
+                runtime_slots(self._sparse_kernels[1], {2: "slots", 3: "generations", 4: "live_rows"})
             runtime_slots(self.proposal._kernels[-1], {7: "slots"})
             if self._candidate_kernels is not None:
                 runtime_slots(self._candidate_kernels[0], {4: "slots"})
@@ -746,6 +905,12 @@ class PreparedDraftDistribution(PreparedSpeculativeDistributions):
             if self._write_dense:
                 keep.add("probabilities")
             self.layout = {name: spec for name, spec in self.layout.items() if name in keep}
+        if self._sparse_kernels is not None:
+            keep = {"maximum", "valid", "packed_top_k", "packed_top_p", "proposal_selected",
+                    "sparse_block_max", "sparse_candidates"}
+            if self._write_dense:
+                keep.add("probabilities")
+            self.layout = {name: spec for name, spec in self.layout.items() if name in keep}
         self._has_support = has_support
         self.proposal._support = None
         self.sampled = self.valid = self.candidates = None
@@ -758,8 +923,8 @@ class PreparedDraftDistribution(PreparedSpeculativeDistributions):
         return self
 
     def run(self, scratch, logits=None, *, source_logits=None, source_bias=None, shortlist_scores=None,
-            shortlist_ids=None, candidates=None, seed=None, offset=None, sampled=None,
-            slots=None, generations=None, live_rows=None):
+            shortlist_ids=None, sparse_scores=None, sparse_ids=None, candidates=None, seed=None, offset=None,
+            sampled=None, slots=None, generations=None, live_rows=None):
         from ignition.preparation.triton import launch_triton
 
         if not self._prepared:
@@ -772,11 +937,12 @@ class PreparedDraftDistribution(PreparedSpeculativeDistributions):
         live_rows = self.live_rows if live_rows is None else live_rows
         runtime = dict(logits=logits, source_logits=source_logits, source_bias=source_bias,
                        shortlist_scores=shortlist_scores, shortlist_ids=shortlist_ids,
+                       sparse_scores=sparse_scores, sparse_ids=sparse_ids,
                        candidates=candidates, seed=seed, offset=offset, sampled=sampled,
                        slots=slots, generations=generations, live_rows=live_rows)
         if functional and self._has_support:
             scratch = dict(scratch)
-            ref = shortlist_scores if logits is None else logits
+            ref = logits if logits is not None else (shortlist_scores if shortlist_scores is not None else sparse_scores)
             batch = ref.shape[0]
             if "support_ids" not in scratch:
                 scratch["support_ids"] = torch.empty((batch, DRAFT_CANDIDATES), dtype=torch.int64, device=ref.device)
@@ -792,6 +958,12 @@ class PreparedDraftDistribution(PreparedSpeculativeDistributions):
                     args[20] = candidates.stride(0)
                     args[21] = shortlist_scores.stride(0)
                     args[22] = shortlist_ids.stride(0)
+                elif self._sparse_kernels is not None and kernel is self._sparse_kernels[0]:
+                    args[13] = candidates.stride(0)
+                    args[14] = sparse_scores.stride(0)
+                    args[15] = sparse_ids.stride(0)
+                elif self._sparse_kernels is not None and kernel is self._sparse_kernels[1]:
+                    args[13] = candidates.stride(0)
                 elif self._score_kernels and kernel is self._score_kernels[0]:
                     args[11] = candidates.stride(0)
                 elif self._score_kernels and kernel is self._score_kernels[1]:
@@ -804,7 +976,10 @@ class PreparedDraftDistribution(PreparedSpeculativeDistributions):
                     args[3] = shortlist_ids.stride(0)
             launch_triton(kernel.kernel, kernel.compiled, tuple(args), kernel.grid, **kernel.options)
 
-        if self._shortlist_score_kernel is not None:
+        if self._sparse_kernels is not None:
+            for kernel in self._sparse_kernels:
+                launch(kernel)
+        elif self._shortlist_score_kernel is not None:
             launch(self._shortlist_score_kernel)
         elif self._candidate_kernels is None:
             if source_logits is not None:
@@ -816,7 +991,7 @@ class PreparedDraftDistribution(PreparedSpeculativeDistributions):
         else:
             for kernel in self._candidate_kernels:
                 launch(kernel)
-        if self._runtime_shortlist and self._write_dense:
+        if (self._runtime_shortlist or self._runtime_sparse) and self._write_dense:
             scratch["probabilities"].zero_()
         for kernel in self.proposal._kernels:
             launch(kernel)
@@ -831,7 +1006,10 @@ class PreparedDraftDistribution(PreparedSpeculativeDistributions):
     def __call__(self):
         if not self._prepared:
             raise RuntimeError("draft proposal requires prepare() before capture")
-        if self._shortlist_score_kernel is not None:
+        if self._sparse_kernels is not None:
+            for kernel in self._sparse_kernels:
+                kernel()
+        elif self._shortlist_score_kernel is not None:
             self._shortlist_score_kernel()
         elif self._candidate_kernels is None:
             self.prepare_scores()

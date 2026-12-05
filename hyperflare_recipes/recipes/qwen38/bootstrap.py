@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -131,6 +132,10 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.mtp_expert_quantization
 
     @property
+    def flash_head(self):
+        return self.parameters.flash_head
+
+    @property
     def stream_overlap(self) -> bool:
         return self.parameters.stream_overlap.enabled
 
@@ -164,6 +169,27 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("MTP expert quantization must be nvfp4")
         if self.mtp_expert_quantization is not None and (not self.mtp or self.speculative_method != "mtp"):
             raise ValueError("--mtp-expert-quantization requires MTP speculation")
+        if self.flash_head.enabled:
+            if not self.mtp or self.speculative_method != "mtp":
+                raise ValueError("--flash-head requires MTP speculation")
+            if max(self.speculative_widths, default=1) <= 1:
+                raise ValueError("--flash-head requires positive draft depth")
+            if (type(self.flash_head.cluster_size) is not int
+                    or not 16 <= self.flash_head.cluster_size <= 4096
+                    or self.flash_head.cluster_size % 16):
+                raise ValueError("--flash-head-cluster-size must be a multiple of 16 in [16, 4096]")
+            if type(self.flash_head.probes) is not int or not 1 <= self.flash_head.probes <= 512:
+                raise ValueError("--flash-head-probes must be an integer in [1, 512]")
+            if self.flash_head.precision not in ("fp8", "bf16"):
+                raise ValueError("--flash-head-precision must be fp8 or bf16")
+            world = 1 if self.devices is None else len(self.devices)
+            local_vocab = self.geometry.vocab_size // world
+            local_clusters = math.ceil(local_vocab / self.flash_head.cluster_size)
+            local_probes = max(1, math.ceil(self.flash_head.probes / world))
+            if local_probes > local_clusters:
+                raise ValueError(
+                    f"--flash-head-probes ({self.flash_head.probes}) exceeds available clusters per rank ({local_clusters})"
+                )
         if (self.online_mxfp8 or self.draft_head_quantization is not None) and (
                 not self.mtp or self.speculative_method != "dflash2"):
             raise ValueError("Flash Next online MXFP8 and draft head conversion require DFlash2")
@@ -306,6 +332,13 @@ def _identity(manifest, world_size=1, *, config=None, draft_config=None):
             value["draft"] = dict(method=config.speculative_method,
                 online_mxfp8=config.online_mxfp8, draft_head_quantization=config.draft_head_quantization,
                 mtp_expert_quantization=config.mtp_expert_quantization)
+            if config.flash_head.enabled:
+                value["draft"].update(
+                    flash_head=True,
+                    flash_head_cluster_size=config.flash_head.cluster_size,
+                    flash_head_probes=config.flash_head.probes,
+                    flash_head_precision=config.flash_head.precision,
+                )
             if draft_config is not None:
                 spec = draft_spec(geometry)
                 value["draft"].update(repository=spec.repository, revision=spec.revision, config=draft_config.text)
@@ -436,7 +469,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
             embedding_weight=weights.tree.model.language_model.embed_tokens.weight,
             lm_head_weight=weights.tree.lm_head.weight, progress=progress, shard=shard,
             shard_hyperconnections=config.shard_hyperconnections,
-            expert_quantization=config.mtp_expert_quantization)
+            expert_quantization=config.mtp_expert_quantization,
+            flash_head=config.flash_head)
     if has_dflash:
         from .draft_config import load as load_draft_config
         from hyperflare_recipes.components.dflash2_weights import DraftWeights
@@ -466,6 +500,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
     coordinator = CollectivePreparation(group) if group is not None else None
     ipc = None if core_storage is None else core_storage.peer_storage
     collective = prefill_collective = vocabulary_collective = hidden_gather_collective = result_collective = shortlist_gather_collective = None
+    flash_head_gather_collective = None
     qsa_decode_gather_collective = qsa_prefill_gather_collective = None
     reduction_width = g.residual_width if config.shard_hyperconnections else g.hidden_size
     result_layouts = ()
@@ -487,6 +522,18 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                     PreparedDraftDistribution.broadcast_layout(slots_capacity),
                     PreparedDraftBlockBroadcast.broadcast_layout(slots_capacity, max_width - 1),
                 )
+    flash_head_local_probe_count = None
+    flash_head_gather_cols = 0
+    if has_mtp and config.flash_head.enabled:
+        from hyperflare_recipes.components.flash_head import (
+            flash_head_gather_columns,
+            flash_head_local_probes,
+        )
+
+        flash_head_local_probe_count = flash_head_local_probes(config.flash_head.probes, shard.world_size)
+        flash_head_gather_cols = flash_head_gather_columns(
+            config.flash_head.probes, config.flash_head.cluster_size, shard.world_size,
+        )
     if coordinator is not None and coordinator.spans_hosts:
         from hyperflare_recipes.components.collectives import packed_broadcast_layout
 
@@ -497,9 +544,11 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
             max_tokens=max(config.request_capacity, vocabulary_rows, hidden_rows), pipe_tokens=config.token_capacity, hidden_size=reduction_width,
             gather_bytes=max(vocabulary_rows * (g.vocab_size // shard.world_size) * 2,
                              hidden_rows * (g.hidden_size // shard.world_size) * 2,
+                             config.request_capacity * flash_head_gather_cols * 2,
                              (result_bytes + 15) // 16 * 16), core_storage=core_storage, ring=config.roce_ring, ring_open=config.roce_chain)
         hidden_gather_collective = collective if has_dflash else None
         shortlist_gather_collective = collective if has_dflash else None
+        flash_head_gather_collective = collective if (has_mtp and config.flash_head.enabled) else None
     elif group is not None:
         collective = create_all_reduce_runtime(group, device, max_tokens=max(config.token_capacity, draft_rows), hidden_size=reduction_width, ipc=ipc)
         if config.prefill_chunk_size >= _DMA_PREFILL_TOKENS:
@@ -508,6 +557,13 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
             )
         vocabulary_collective = create_all_gather_runtime(group, device, max_rows=vocabulary_rows, columns=g.vocab_size, ipc=ipc)
         result_collective = create_result_broadcast_runtime(group, device, layouts=result_layouts, ipc=ipc)
+        if has_mtp and config.flash_head.enabled:
+            flash_head_gather_collective = create_all_gather_runtime(
+                group, device,
+                max_rows=config.request_capacity,
+                columns=flash_head_gather_cols * shard.world_size,
+                ipc=ipc,
+            )
         if has_dflash:
             hidden_gather_collective = create_all_gather_runtime(group, device,
                 max_rows=hidden_rows, columns=g.hidden_size, ipc=ipc)
@@ -537,6 +593,16 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                    "force_moe_decode_a16": config.force_moe_decode_a16,
                    "speculative_method": config.speculative_method,
                    "online_mxfp8": config.online_mxfp8, "draft_head_quantization": config.draft_head_quantization,
+                   **(
+                       {
+                           "flash_head": True,
+                           "flash_head_cluster_size": config.flash_head.cluster_size,
+                           "flash_head_probes": config.flash_head.probes,
+                           "flash_head_precision": config.flash_head.precision,
+                       }
+                       if config.flash_head.enabled
+                       else {}
+                   ),
                    **tiered.identity_fields()},
         headroom_bytes=config.headroom_bytes, benchmark_storage=core_storage)
     session.__enter__()
@@ -613,7 +679,9 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                 else:
                     from .speculative_model import SpeculativePreparation
                     draft_options = dict(mtp_weights=mtp_weights, result_runtime=result_collective,
-                                         qsa_gather_runtime=qsa_decode_gather_collective)
+                                         qsa_gather_runtime=qsa_decode_gather_collective,
+                                         flash_head_gather_runtime=flash_head_gather_collective,
+                                         flash_head_probes=flash_head_local_probe_count)
 
                 speculation = SpeculativePreparation(weights=weights, **draft_options,
                     pool=state, requests=requests, inputs=inputs, scratch=scratch, workspaces=workspaces,
@@ -894,7 +962,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                 speculative_shapes=config.speculative_shapes,
                 speculative_method=config.speculative_method,
                 speculative_state_columns=8, draft_raw_ring_capacity=layout.draft_ring_capacity if has_mtp else 0,
-                speculative_fixed_width=config.speculative_fixed_width)
+                speculative_fixed_width=config.speculative_fixed_width,
+                flash_head=config.flash_head.enabled if has_mtp else False)
         tokenizer_path = frontend_asset_path(manifest.snapshot, "tokenizer.json")
         tokenizer_sha256 = (
             FRONTEND_SHA256["tokenizer.json"] if g.strict_frontend_hashes
@@ -928,7 +997,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                 speculative_fixed_width=config.speculative_fixed_width)
         resources = (scoring, weights, table, session, state, requests, inputs, lookahead_inputs, workspaces, rotary,
             cache, final_cache, admission, transfer, features, vision_inputs,
-            functions, compiled_functions, decoders, owners, stream, graph_pool, speculation, mtp_weights, draft_weights, draft_head, draft_config, collective, prefill_collective, vocabulary_collective, hidden_gather_collective, result_collective, shortlist_gather_collective, qsa_decode_gather_collective, qsa_prefill_gather_collective, coordinator, *tiered.resources())
+            functions, compiled_functions, decoders, owners, stream, graph_pool, speculation, mtp_weights, draft_weights, draft_head, draft_config, collective, prefill_collective, vocabulary_collective, hidden_gather_collective, result_collective, shortlist_gather_collective, flash_head_gather_collective, qsa_decode_gather_collective, qsa_prefill_gather_collective, coordinator, *tiered.resources())
         report(f"prepared {len(graphs)} graphs with {page_capacity} preparation KV pages")
         from .export import disposable_ranges
 
@@ -950,7 +1019,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
             resources=resources, server_config=server_config, memory_report=memory, session=session,
             close_resources=(table, *((scoring,) if scoring is not None else ()),
                              *tiered.close_resources(),
-                             *tuple(runtime for runtime in (prefill_collective, hidden_gather_collective, result_collective, shortlist_gather_collective, qsa_decode_gather_collective, qsa_prefill_gather_collective)
+                             *tuple(runtime for runtime in (prefill_collective, hidden_gather_collective, result_collective, shortlist_gather_collective, flash_head_gather_collective, qsa_decode_gather_collective, qsa_prefill_gather_collective)
                                     if runtime is not None and runtime is not collective),
                              *((vocabulary_collective, collective) if collective is not None else ())))
     except BaseException:

@@ -87,6 +87,7 @@ class MTPOutput:
     residual: torch.Tensor
     hidden: torch.Tensor
     logits: torch.Tensor
+    candidate_ids: torch.Tensor | None = None
 
 
 torch.utils._pytree.register_dataclass(MTPOutput)
@@ -170,7 +171,8 @@ class PreparedMTP:
     def __init__(self, weights: MTPWeights, scratch: MTPScratch, token_ids, target_hidden,
                  qsa_state, metadata, rotary, workspace: ScratchArena, *, output_indices,
                  session, name: str, draft_tokens: int = 7, max_cache_pages=None, cache_only: bool = False,
-                 allow_triton_gate: bool = False, runtime=None, vocabulary_runtime=None, coordinator=None):
+                 allow_triton_gate: bool = False, runtime=None, vocabulary_runtime=None, coordinator=None,
+                 flash_head_probes: int | None = None, flash_head_gather_runtime=None):
         tokens, device = scratch.residual.shape[0], scratch.residual.device
         residual_width = scratch.residual.shape[1]
         if (target_hidden.shape != (tokens, residual_width) or target_hidden.dtype != torch.bfloat16
@@ -188,6 +190,7 @@ class PreparedMTP:
         if source < output + scratch.residual.nbytes and output < source + target_hidden.nbytes:
             raise ValueError("MTP feedback input must not alias its residual output")
         self.cache_only = cache_only
+        self.flash_head = None
         self.weights, self.scratch, self.token_ids = weights, scratch, token_ids
         self.target_hidden, self.metadata, self.output_indices = target_hidden, metadata, output_indices
         self.workspace = workspace
@@ -229,7 +232,29 @@ class PreparedMTP:
                     session=session, coordinator=coordinator, name=f"{name}.moe_reduce",
                     has_addend=not getattr(self.moe.experts, "reduces_into_shared", False)),
             )
-        if vocabulary_runtime is None and weights.draft_head is not None:
+        self.flash_head = None
+        if getattr(weights, "flash_head", None) is not None:
+            from hyperflare_recipes.components.flash_head import (
+                DEFAULT_FLASH_HEAD_PROBES,
+                PreparedFlashHead,
+                flash_head_local_probes,
+            )
+
+            probes = (
+                flash_head_local_probes(DEFAULT_FLASH_HEAD_PROBES, weights.shard.world_size)
+                if flash_head_probes is None else flash_head_probes
+            )
+            self.flash_head = PreparedFlashHead(
+                scratch.selected_hidden,
+                weights.flash_head,
+                probes=probes,
+                session=session,
+                name=f"{name}.lm_head",
+                gather_runtime=flash_head_gather_runtime,
+                coordinator=coordinator,
+            )
+            self.lm_head = None
+        elif vocabulary_runtime is None and weights.draft_head is not None:
             self.lm_head = QuantizedProjection(scratch.selected_hidden, weights.draft_head, scratch.logits,
                                                session=session, name=f"{name}.lm_head", activation_mode="a16", workspace=workspace)
         elif vocabulary_runtime is None:
@@ -258,7 +283,10 @@ class PreparedMTP:
             self.mlp_hc.functional(session=session)
             self.moe.functional(session=session)
             self.final_mixer.functional(session=session)
-            self.lm_head.functional(session=session)
+            if self.flash_head is not None:
+                self.flash_head.functional(session=session)
+            else:
+                self.lm_head.functional(session=session)
             for reduction in self.reductions:
                 reduction.functional(session=session)
         return self
@@ -292,4 +320,8 @@ class PreparedMTP:
         residual = self.mlp_hc.combine_runtime(residual, block, injection)
         residual.masked_fill_(~active[:, None], 0)
         hidden, _ = self.final_mixer.mix_runtime(residual)
-        return MTPOutput(residual, hidden, self.lm_head(torch.index_select(hidden, 0, output_indices)))
+        selected = torch.index_select(hidden, 0, output_indices)
+        if self.flash_head is not None:
+            cand_logits, cand_ids = self.flash_head(selected)
+            return MTPOutput(residual, hidden, cand_logits, cand_ids)
+        return MTPOutput(residual, hidden, self.lm_head(selected))

@@ -12,6 +12,7 @@ import json
 
 import torch
 
+from hyperflare_recipes.components.flash_head import FlashHeadWeight, build_flash_head_weight
 from hyperflare_recipes.components.parallel import TensorParallelShard
 from hyperflare_recipes.components.vocabulary import nvfp4_draft_head
 from ignition.preparation.checkpoint import CheckpointError
@@ -137,7 +138,7 @@ def create_mtp_modules(manifest: CheckpointManifest):
     return module
 
 
-@weight_container(('module', 'attention', 'moe', 'embedding', 'lm_head', 'draft_head'))
+@weight_container(('module', 'attention', 'moe', 'embedding', 'lm_head', 'draft_head', 'flash_head'))
 @dataclass(frozen=True)
 class MTPWeights:
     module: torch.nn.Module
@@ -149,12 +150,14 @@ class MTPWeights:
     allocated_bytes: int
     shard: TensorParallelShard = TensorParallelShard(0, 1)
     draft_head: object | None = None
+    flash_head: FlashHeadWeight | None = None
 
     @classmethod
     def load(cls, manifest: CheckpointManifest, device, *, embedding_weight, lm_head_weight, progress=None,
              shard: TensorParallelShard = TensorParallelShard(0, 1),
              shard_hyperconnections: bool = False,
-             expert_quantization: str | None = None):
+             expert_quantization: str | None = None,
+             flash_head=None):
         device = torch.device(device)
         if device.type != "cuda":
             raise ValueError("MTP weights require a CUDA device")
@@ -210,9 +213,20 @@ class MTPWeights:
         attention_module.register_buffer("packed_qkv", qkv, persistent=False)
         attention = {"qkv_proj": qkv, **{name: attention_module.get_submodule(name).weight
                      for name in ("o_proj", "indexer.index_qk_proj")}}
-        # Drafts read the vocabulary through an NVFP4 copy of the BF16 head: a proposal
-        # distribution only has to be the q that generated it; verification keeps BF16.
-        draft_head = nvfp4_draft_head(lm_head_weight)
+        # Drafts read the vocabulary through either a FlashHead clustered multi-probe
+        # index or an NVFP4 dense copy of the BF16 head: a proposal distribution only
+        # has to be the q that generated it; target verification retains BF16.
+        if flash_head is not None and flash_head.enabled:
+            draft_head = None
+            flash_head_weight = build_flash_head_weight(
+                lm_head_weight,
+                token_offset=shard.rank * lm_head_weight.shape[0],
+                cluster_size=flash_head.cluster_size,
+                precision=flash_head.precision,
+            )
+        else:
+            draft_head = nvfp4_draft_head(lm_head_weight)
+            flash_head_weight = None
         torch.cuda.synchronize(device)
         return cls(module, attention, moe, embedding_weight, lm_head_weight,
-                   stored, allocated_tensor_bytes(device) - before, shard, draft_head)
+                   stored, allocated_tensor_bytes(device) - before, shard, draft_head, flash_head_weight)

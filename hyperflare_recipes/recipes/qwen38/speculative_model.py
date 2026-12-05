@@ -29,10 +29,13 @@ class SpeculativePreparation:
                  workspaces, rotary, cache, table, session, completion, frame, sequence,
                  context, prefill_capacity, max_cache_pages,
                  runtime=None, vocabulary_runtime=None, result_runtime=None, qsa_gather_runtime=None,
+                 flash_head_gather_runtime=None, flash_head_probes=None,
                  coordinator=None, verification_width=8, sampling_workspace=None):
         self.collectives = dict(runtime=runtime, vocabulary_runtime=vocabulary_runtime, coordinator=coordinator)
         self.result_runtime = result_runtime
         self.qsa_gather_runtime = qsa_gather_runtime
+        self.flash_head_gather_runtime = flash_head_gather_runtime
+        self.flash_head_probes = flash_head_probes
         self.weights, self.mtp_weights, self.pool, self.requests = weights, mtp_weights, pool, requests
         self.inputs, self.scratch, self.workspaces, self.rotary = inputs, scratch, workspaces, rotary
         self.cache, self.table, self.session = cache, table, session
@@ -77,11 +80,19 @@ class SpeculativePreparation:
         return {"draft_page_tables": self.draft_tables}
 
     def mtp(self, metadata, name, *, cache_only=False, allow_triton_gate=False):
+        flash_kwargs = (
+            {}
+            if cache_only
+            else dict(
+                flash_head_probes=getattr(self, "flash_head_probes", None),
+                flash_head_gather_runtime=getattr(self, "flash_head_gather_runtime", None),
+            )
+        )
         module = PreparedMTP(self.mtp_weights, self.mtp_scratch.rows(metadata.tokens, metadata.rows),
             metadata.token_ids, metadata.hidden, self.cache[self.mtp_layer_idx], metadata.qsa, self.rotary,
             self.workspaces, output_indices=metadata.output_indices, session=self.session,
             name=name, draft_tokens=7, max_cache_pages=self.max_cache_pages, cache_only=cache_only,
-            allow_triton_gate=allow_triton_gate, **self.collectives)
+            allow_triton_gate=allow_triton_gate, **flash_kwargs, **self.collectives)
         self.mtp_modules.append(module)
         return module
 
@@ -235,7 +246,21 @@ class PreparedSpeculativeRound:
             o.requests, slots, epochs, o.inputs.live_rows, self.drafts, prefix_offset=index,
             seed=self.seed, offset=self.offset, sampled=self.sampled) for index in range(w - 1))
         target.prepare()
+        flash_head = None if self.draft is None else getattr(self.draft, "flash_head", None)
+        sparse_scores_example = sparse_ids_example = None
+        if flash_head is not None and proposals:
+            device = o.pool.backing.device
+            sparse_scores_example = torch.zeros((b, flash_head.total_candidates), dtype=torch.float32, device=device)
+            sparse_ids_example = (
+                torch.arange(flash_head.total_candidates, dtype=torch.int32, device=device)
+                .remainder(o.requests.vocab_size)
+                .unsqueeze(0)
+                .expand(b, -1)
+                .contiguous()
+            )
         for proposal in proposals:
+            if sparse_scores_example is not None:
+                proposal.bind_sparse_logits(sparse_scores_example, sparse_ids_example)
             proposal.prepare()
         verify = PreparedStochasticVerification(self.draft_probabilities, self.drafts, target.probabilities,
             o.requests, slots, epochs, o.inputs.live_rows, rng=o.rng,
@@ -333,9 +358,15 @@ class PreparedSpeculativeRound:
                                       draft_metadata.qsa, draft_metadata.output_indices)
             sampled = torch.empty((b,), dtype=torch.int64, device=slots.device)
             proposal_scratch = bind_scratch(proposal.layout, device=slots.device)
-            probabilities = proposal.run(proposal_scratch, draft_result.logits.view(b, 1, -1),
-                candidates=drafts, seed=seed, offset=base_offset + 4 * index, sampled=sampled,
-                slots=slots, generations=inputs.row_generations[:b], live_rows=inputs.live_rows)
+            if draft_result.candidate_ids is not None:
+                probabilities = proposal.run(proposal_scratch,
+                    sparse_scores=draft_result.logits, sparse_ids=draft_result.candidate_ids,
+                    candidates=drafts, seed=seed, offset=base_offset + 4 * index, sampled=sampled,
+                    slots=slots, generations=inputs.row_generations[:b], live_rows=inputs.live_rows)
+            else:
+                probabilities = proposal.run(proposal_scratch, draft_result.logits.view(b, 1, -1),
+                    candidates=drafts, seed=seed, offset=base_offset + 4 * index, sampled=sampled,
+                    slots=slots, generations=inputs.row_generations[:b], live_rows=inputs.live_rows)
             draft_probabilities[:, index].copy_(probabilities[:, 0])
             drafts[:, index].copy_(sampled)
             draft_valid[:, index].copy_(proposal_scratch["valid"][:, 0])

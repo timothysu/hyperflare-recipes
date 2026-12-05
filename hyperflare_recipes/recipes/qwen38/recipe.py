@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, fields, replace
 import json
+import math
 from pathlib import Path
 from types import MappingProxyType
 
@@ -36,6 +37,7 @@ from ignition.preparation.bootstrap import common_preparation_kwargs
 
 from hyperflare_recipes.parameters import (
     DraftQuantizationParameters,
+    FlashHeadParameters,
     NativeDenseActivationsParameters,
     OnlineMXFP8Parameters,
     StreamOverlapParameters,
@@ -86,6 +88,7 @@ class Qwen38Parameters(RecipeParameters):
     draft_quantization: DraftQuantizationParameters = DraftQuantizationParameters(
         draft_head_choices=("mxfp8", "nvfp4"),
     )
+    flash_head: FlashHeadParameters = FlashHeadParameters()
     tiered_moe_offload: TieredMoeOffloadParameters = TieredMoeOffloadParameters(
         offloaded_expert_bytes=67_947_724_800,
         default_predictor_model="qwen38",
@@ -151,6 +154,16 @@ class Qwen38Parameters(RecipeParameters):
             self.speculation is None or (self.speculation.method or "mtp") != "mtp"
         ):
             raise UsageError("--mtp-expert-quantization requires --speculative-method mtp")
+        if self.flash_head.enabled:
+            world = 1 if context.world_size is None else context.world_size
+            local_vocab = geometry.vocab_size // world
+            local_clusters = math.ceil(local_vocab / self.flash_head.cluster_size)
+            local_probes = max(1, math.ceil(self.flash_head.probes / world))
+            if local_probes > local_clusters:
+                raise UsageError(
+                    f"--flash-head-probes ({self.flash_head.probes}) exceeds available clusters per rank "
+                    f"({local_clusters} at cluster_size={self.flash_head.cluster_size}, TP{world})"
+                )
 
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
         weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
@@ -165,6 +178,19 @@ class Qwen38Parameters(RecipeParameters):
             bf16_bytes = g.num_experts * 3 * g.hidden_size * g.moe_intermediate_size * 2
             nvfp4_bytes = g.num_experts * 3 * g.hidden_size * g.moe_intermediate_size * 9 // 16
             weights_bytes = max(1, weights_bytes - (bf16_bytes - nvfp4_bytes) // context.world_size)
+        if self.flash_head.enabled and context.world_size:
+            g = _geometry_for_context(context)
+            local_vocab = g.vocab_size // context.world_size
+            num_clusters = math.ceil(local_vocab / self.flash_head.cluster_size)
+            padded = num_clusters * self.flash_head.cluster_size
+            centroids_bytes = num_clusters * g.hidden_size * 2
+            token_id_bytes = padded * 4
+            if self.flash_head.precision == "fp8":
+                flash_bytes = centroids_bytes + padded * g.hidden_size + padded * 4 + token_id_bytes
+            else:
+                flash_bytes = centroids_bytes + padded * g.hidden_size * 2 + token_id_bytes
+            nvfp4_head_bytes = local_vocab * g.hidden_size * 9 // 16
+            weights_bytes = max(1, weights_bytes + flash_bytes - nvfp4_head_bytes)
         return weights_bytes
 
     def adjust_headroom_bytes(self, headroom_bytes: int, context: ParameterContext) -> int:
