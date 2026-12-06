@@ -35,7 +35,6 @@ from ignition.parameters import (
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
 from hyperflare_recipes.components.trellismx_release import (
-    HAS_CHECKPOINT_OVERLAY,
     TRELLISMX_OVERLAY,
     TRELLISMX_PER_EXPERT_OVERLAY,
     require_trellismx_mtp_support,
@@ -277,7 +276,7 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
     # A refusal or a failed template download is reported here, before any rank starts, so that its guidance
     # reaches the command line at every rank count; a rank that fails during preparation prints a traceback.
     overlay = getattr(plan.checkpoint, "overlay", None)
-    if method == "mtp" and HAS_CHECKPOINT_OVERLAY:
+    if method == "mtp":
         require_trellismx_mtp_support(overlay is not TRELLISMX_PER_EXPERT_OVERLAY, plan.checkpoint.alias)
     resolved_snapshot = Path(snapshot).resolve()
     if overlay is None:
@@ -304,33 +303,29 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
 _TRELLISMX_V2_CARRIER_BYTES = 19_339_524_984
 _TRELLISMX_V2_SIDECAR_BYTES = 91_966_908_114
 
-_TRELLISMX_PER_EXPERT_CHECKPOINT = (
-    # Four-rate per-expert ({k2,p25,k3,k4}) CSF TrellisMX 2.375 bpw QEC release:
-    # 18.01 GiB root-level BF16 carrier (19,339,524,984 payload bytes, including all
-    # 347 BF16 vision tensors) plus 85.651 GiB (91,966,908,114 bytes) across 168 lossless
-    # CSF TP4 sidecars for layers 3..44 (no MTP layer 45 sidecar) = 111,306,433,098 bytes.
-    # TP2 merges contiguous TP4 sidecar pairs ((0,1) -> rank 0, (2,3) -> rank 1) losslessly.
-    Checkpoint(
-        alias="glm-5.3-flash-trellismx-2375-qec",
-        repository="brandonmusic/GLM-5.3-Flash-TrellisMX-2.375bpw-QEC",
-        revision="0a3a30c41414ffdf7b88635d6adbd0976d5d1c8d",
-        architecture="Glm5NextForConditionalGeneration",
-        stored_bytes=_TRELLISMX_V2_CARRIER_BYTES + _TRELLISMX_V2_SIDECAR_BYTES,
-        device_bytes=_TRELLISMX_V2_CARRIER_BYTES + _TRELLISMX_V2_SIDECAR_BYTES,
-        expansion_bytes=17_826_328_030,
-        draft_bytes=0,
-        ranks={2: _RANKS[2], 4: _RANKS[4]},
-        plain_ranks={2: _PLAIN_RANKS[2], 4: _PLAIN_RANKS[4]},
-        overlay=TRELLISMX_PER_EXPERT_OVERLAY,
-    )
-    if HAS_CHECKPOINT_OVERLAY
-    else None
+# Four-rate per-expert ({k2,p25,k3,k4}) CSF TrellisMX 2.375 bpw QEC release:
+# 18.01 GiB root-level BF16 carrier (19,339,524,984 payload bytes, including all
+# 347 BF16 vision tensors) plus 85.651 GiB (91,966,908,114 bytes) across 168 lossless
+# CSF TP4 sidecars for layers 3..44 (no MTP layer 45 sidecar) = 111,306,433,098 bytes.
+# TP2 merges contiguous TP4 sidecar pairs ((0,1) -> rank 0, (2,3) -> rank 1) losslessly.
+_TRELLISMX_PER_EXPERT_CHECKPOINT = Checkpoint(
+    alias="glm-5.3-flash-trellismx-2375-qec",
+    repository="brandonmusic/GLM-5.3-Flash-TrellisMX-2.375bpw-QEC",
+    revision="0a3a30c41414ffdf7b88635d6adbd0976d5d1c8d",
+    architecture="Glm5NextForConditionalGeneration",
+    stored_bytes=_TRELLISMX_V2_CARRIER_BYTES + _TRELLISMX_V2_SIDECAR_BYTES,
+    device_bytes=_TRELLISMX_V2_CARRIER_BYTES + _TRELLISMX_V2_SIDECAR_BYTES,
+    expansion_bytes=17_826_328_030,
+    draft_bytes=0,
+    ranks={2: _RANKS[2], 4: _RANKS[4]},
+    plain_ranks={2: _PLAIN_RANKS[2], 4: _PLAIN_RANKS[4]},
+    overlay=TRELLISMX_PER_EXPERT_OVERLAY,
 )
 
 
 def inspect_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint | None:
     """Account for v2 per-expert TrellisMX sidecar bytes and local-directory completeness."""
-    if _TRELLISMX_PER_EXPERT_CHECKPOINT is None or getattr(replacement, "overlay", None) is not TRELLISMX_PER_EXPERT_OVERLAY:
+    if getattr(replacement, "overlay", None) is not TRELLISMX_PER_EXPERT_OVERLAY:
         return None
     from ignition.preparation.checkpoint import read_overlay_manifest
 
@@ -343,8 +338,24 @@ def inspect_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint |
             f"{metadata} lacks the complete 168-file per-expert TrellisMX sidecar set matching manifest total_sidecar_bytes"
         )
     sidecar_bytes = int(manifest["total_sidecar_bytes"])
-    # On entry, replacement.stored_bytes counts only the carrier shards, not the routed-expert sidecars.
-    total_stored = replacement.stored_bytes + sidecar_bytes
+    if "files" in manifest:
+        files = manifest["files"]
+        if not isinstance(files, list) or not files:
+            raise UsageError(f"{metadata} manifest 'files' must be a nonempty list")
+        listed_bytes = 0
+        for entry in files:
+            size = entry.get("bytes") if isinstance(entry, dict) else None
+            if type(size) is not int or size <= 0:
+                raise UsageError(f"{metadata} manifest file entry {entry!r} has invalid 'bytes'")
+            listed_bytes += size
+        if listed_bytes != sidecar_bytes:
+            raise UsageError(
+                f"{metadata} manifest files sum to {listed_bytes} bytes, disagreeing with total_sidecar_bytes {sidecar_bytes}"
+            )
+        # Core overlay resolution already summed carrier shards plus manifest["files"] into replacement.stored_bytes.
+        total_stored = replacement.stored_bytes
+    else:
+        total_stored = replacement.stored_bytes + sidecar_bytes
     qualified = _TRELLISMX_PER_EXPERT_CHECKPOINT
     scale = total_stored / qualified.stored_bytes
     sidecar_scale = sidecar_bytes / _TRELLISMX_V2_SIDECAR_BYTES
@@ -367,24 +378,20 @@ def usage(prepared):
 
 
 _OVERLAY_CHECKPOINTS = (
-    (
-        # The TrellisMX release overlays its routed experts on the pinned carrier: the
-        # carrier's 19_339_670_136 payload bytes plus 165_721_576_928 bytes of sidecars,
-        # one per layer and rank of a TP4 partition, so only TP4 can load it.
-        Checkpoint(
-            alias="glm-5.3-flash-trellismx", repository="brandonmusic/glm-5.3-flash-tr3-fp8",
-            revision="80cbe535eabbeddfbd567e376a09ac559bcbac75", architecture="Glm5NextForConditionalGeneration",
-            stored_bytes=185_061_247_064, device_bytes=185_061_247_064, expansion_bytes=10_046_638_288,
-            # Layer 45's four sidecars, as prepared, plus its 25 non-expert tensors.
-            draft_bytes=4_457_303_696,
-            ranks={4: _RANKS[4]},
-            plain_ranks={4: _PLAIN_RANKS[4]},
-            overlay=TRELLISMX_OVERLAY,
-        ),
-        _TRELLISMX_PER_EXPERT_CHECKPOINT,
-    )
-    if HAS_CHECKPOINT_OVERLAY
-    else ()
+    # The TrellisMX release overlays its routed experts on the pinned carrier: the
+    # carrier's 19_339_670_136 payload bytes plus 165_721_576_928 bytes of sidecars,
+    # one per layer and rank of a TP4 partition, so only TP4 can load it.
+    Checkpoint(
+        alias="glm-5.3-flash-trellismx", repository="brandonmusic/glm-5.3-flash-tr3-fp8",
+        revision="80cbe535eabbeddfbd567e376a09ac559bcbac75", architecture="Glm5NextForConditionalGeneration",
+        stored_bytes=185_061_247_064, device_bytes=185_061_247_064, expansion_bytes=10_046_638_288,
+        # Layer 45's four sidecars, as prepared, plus its 25 non-expert tensors.
+        draft_bytes=4_457_303_696,
+        ranks={4: _RANKS[4]},
+        plain_ranks={4: _PLAIN_RANKS[4]},
+        overlay=TRELLISMX_OVERLAY,
+    ),
+    _TRELLISMX_PER_EXPERT_CHECKPOINT,
 )
 
 

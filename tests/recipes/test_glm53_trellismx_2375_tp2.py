@@ -178,7 +178,6 @@ def test_tp4_pair_merge_contract_for_tp2_loading(monkeypatch):
         manifest_sha256="b" * 64,
         layers=(3,),
         world_size=4,
-        bits=4,
         mtp_layer=None,
         carrier_repository="zai-org/GLM-5.3-Flash-BF16",
         carrier_revision="a6c167b62691b2bac901344b65cb651a70f53e43",
@@ -187,7 +186,6 @@ def test_tp4_pair_merge_contract_for_tp2_loading(monkeypatch):
         per_expert=True,
         rate_set=("k2", "p25", "k3", "k4"),
         achieved_bits=2.375,
-        scale_storage="csf",
         carrier_at_root=True,
     )
 
@@ -389,6 +387,16 @@ def _populate_per_expert_sidecars(root: Path, total_bytes: int, *, omit: int = 0
     return created
 
 
+def _per_expert_manifest_files(total_bytes: int) -> list[dict[str, object]]:
+    """Build the 168-entry overlay manifest ``files`` inventory summing to ``total_bytes``."""
+    expected = sorted(expected_per_expert_sidecars())
+    base_size, remainder = divmod(total_bytes, len(expected))
+    return [
+        {"path": rel, "bytes": base_size + (1 if index < remainder else 0)}
+        for index, rel in enumerate(expected)
+    ]
+
+
 def test_local_v2_resolution_accounts_for_sidecar_bytes_and_rejects_missing_sidecars(tmp_path):
     """Local v2 resolution verifies the exact 168-file sidecar inventory and total byte size."""
     from ignition.errors import UsageError
@@ -410,6 +418,7 @@ def test_local_v2_resolution_accounts_for_sidecar_bytes_and_rejects_missing_side
         "assignment_sha256": "a" * 64,
         "scale_storage": "csf",
         "total_sidecar_bytes": sidecar_bytes,
+        "files": _per_expert_manifest_files(sidecar_bytes),
     }))
 
     # A 0-sidecar v2 directory must fail local resolution rather than silently scaling by carrier only.
@@ -496,6 +505,7 @@ def test_remote_hub_v2_resolution_accounts_for_sidecar_bytes_without_local_sidec
         "assignment_sha256": "a" * 64,
         "scale_storage": "csf",
         "total_sidecar_bytes": sidecar_bytes,
+        "files": _per_expert_manifest_files(sidecar_bytes),
     }))
 
     def fake_hf_hub_download(repo_id, filename, *, revision=None, cache_dir=None):
@@ -548,6 +558,7 @@ def test_v2_inspect_replacement_scales_expansion_bytes_only_by_sidecar_bytes(tmp
         "assignment_sha256": "a" * 64,
         "scale_storage": "csf",
         "total_sidecar_bytes": qualified_sidecar_bytes,
+        "files": _per_expert_manifest_files(qualified_sidecar_bytes),
     }))
     _populate_per_expert_sidecars(root, qualified_sidecar_bytes, omit=0)
 
@@ -572,6 +583,7 @@ def test_v2_inspect_replacement_scales_expansion_bytes_only_by_sidecar_bytes(tmp
         "assignment_sha256": "a" * 64,
         "scale_storage": "csf",
         "total_sidecar_bytes": half_sidecars,
+        "files": _per_expert_manifest_files(half_sidecars),
     }))
     _populate_per_expert_sidecars(root_half, half_sidecars, omit=0)
     resolved_half = core_resolve(str(root_half), recipes=recipes())
@@ -804,57 +816,61 @@ def test_per_expert_v2_scale_storage_and_csf_encoding_validation():
             )
 
 
-def test_catalog_imports_cleanly_without_checkpoint_overlay_support(tmp_path):
-    """Catalog import, recipes(), and aliases() succeed when ignition lacks CheckpointOverlay."""
-    import subprocess
+def test_inspect_replacement_validates_optional_manifest_files_field(tmp_path):
+    """inspect_replacement accepts absent or consistent manifest['files'] and rejects malformed entries."""
+    from dataclasses import replace as dc_replace
+    from ignition.errors import UsageError
+    from hyperflare_recipes.components.trellismx_release import MANIFEST_NAME, PER_EXPERT_MANIFEST_SCHEMA
+    from hyperflare_recipes.recipes.glm53.recipe import (
+        _TRELLISMX_PER_EXPERT_CHECKPOINT,
+        inspect_replacement,
+    )
 
-    script = f"""
-import sys
-from pathlib import Path
+    base_manifest = {
+        "schema": PER_EXPERT_MANIFEST_SCHEMA,
+        "counts": {"k2": 100, "p25": 200, "k3": 300, "k4": 400},
+        "assignment_sha256": "a" * 64,
+        "scale_storage": "csf",
+        "total_sidecar_bytes": 1000,
+    }
+    carrier_bytes = 5000
 
-import ignition.declaration as decl
-import ignition.preparation.checkpoint as ckpt
-import ignition.registry  # load core registry before simulating an ignition build without CheckpointOverlay
+    # Absent "files": adds total_sidecar_bytes to carrier stored_bytes.
+    d_absent = tmp_path / "absent"
+    d_absent.mkdir()
+    (d_absent / MANIFEST_NAME).write_text(json.dumps(base_manifest))
+    repl = dc_replace(_TRELLISMX_PER_EXPERT_CHECKPOINT, repository="example/repo", stored_bytes=carrier_bytes)
+    updated = inspect_replacement(d_absent, repl)
+    assert updated is not None
+    assert updated.stored_bytes == carrier_bytes + 1000
 
-for attr in ("CheckpointOverlay",):
-    if hasattr(decl, attr):
-        delattr(decl, attr)
-for attr in ("check_overlay", "checkpoint_assets_root", "overlay_stored_bytes", "read_overlay_manifest"):
-    if hasattr(ckpt, attr):
-        delattr(ckpt, attr)
+    # Valid "files" summing to total_sidecar_bytes: preserves core-summed stored_bytes without double-counting.
+    d_valid = tmp_path / "valid"
+    d_valid.mkdir()
+    (d_valid / MANIFEST_NAME).write_text(
+        json.dumps({**base_manifest, "files": [{"path": "sidecars/a.safetensors", "bytes": 400}, {"path": "sidecars/b.safetensors", "bytes": 600}]})
+    )
+    repl_with_files = dc_replace(_TRELLISMX_PER_EXPERT_CHECKPOINT, repository="example/repo", stored_bytes=carrier_bytes + 1000)
+    updated_valid = inspect_replacement(d_valid, repl_with_files)
+    assert updated_valid is not None
+    assert updated_valid.stored_bytes == carrier_bytes + 1000
 
-from hyperflare_recipes.components import trellismx_release as tr
-assert tr.HAS_CHECKPOINT_OVERLAY is False
-assert tr.TRELLISMX_OVERLAY is None
-assert tr.TRELLISMX_PER_EXPERT_OVERLAY is None
-
-from hyperflare_recipes.recipes import aliases, recipes, resolve
-all_recipes = recipes()
-all_aliases = aliases()
-assert "glm-5.3-flash" in all_aliases
-assert "glm-5.3-flash-nvfp4" in all_aliases
-assert "glm-5.3-flash-trellismx" not in all_aliases
-assert "glm-5.3-flash-trellismx-2375-qec" not in all_aliases
-assert resolve("glm-5.3-flash").recipe.name == "glm53"
-
-plain = Path({str(tmp_path)!r}) / "plain"
-plain.mkdir()
-assert tr.trellismx_assets_root(plain) == plain
-
-overlay_dir = Path({str(tmp_path)!r}) / "overlay"
-overlay_dir.mkdir()
-(overlay_dir / tr.MANIFEST_NAME).write_text("{{}}")
-for fn in (lambda: tr.trellismx_files_present(overlay_dir), lambda: tr.trellismx_assets_root(overlay_dir)):
-    try:
-        fn()
-    except ImportError as exc:
-        assert "CheckpointOverlay" in str(exc)
-    else:
-        raise AssertionError("expected ImportError when CheckpointOverlay is unavailable")
-"""
-    root = Path(__file__).resolve().parents[2]
-    result = subprocess.run([sys.executable, "-c", script], cwd=root, check=False, capture_output=True, text=True)
-    assert result.returncode == 0, result.stderr
+    # Malformed "files" values or sum mismatch raise UsageError instead of falling back.
+    for idx, bad_files in enumerate((
+        None,
+        [],
+        {},
+        ["not-a-dict"],
+        [{"path": "sidecars/a.safetensors", "bytes": True}],
+        [{"path": "sidecars/a.safetensors", "bytes": 0}],
+        [{"path": "sidecars/a.safetensors", "bytes": -5}],
+        [{"path": "sidecars/a.safetensors", "bytes": 999}],
+    )):
+        d_bad = tmp_path / f"bad_{idx}"
+        d_bad.mkdir()
+        (d_bad / MANIFEST_NAME).write_text(json.dumps({**base_manifest, "files": bad_files}))
+        with pytest.raises(UsageError):
+            inspect_replacement(d_bad, repl_with_files)
 
 
 def test_v2_read_verified_skips_whole_file_sha256_and_verified_sidecar_uses_memoryview(tmp_path, monkeypatch):
@@ -934,7 +950,6 @@ def test_v2_read_verified_skips_whole_file_sha256_and_verified_sidecar_uses_memo
         manifest_sha256="b" * 64,
         layers=(3,),
         world_size=4,
-        bits=4,
         mtp_layer=None,
         carrier_repository="zai-org/GLM-5.3-Flash-BF16",
         carrier_revision="a6c167b62691b2bac901344b65cb651a70f53e43",
@@ -943,7 +958,6 @@ def test_v2_read_verified_skips_whole_file_sha256_and_verified_sidecar_uses_memo
         per_expert=True,
         rate_set=("k2",),
         achieved_bits=2.375,
-        scale_storage="csf",
         carrier_at_root=True,
     )
     assert release.runtime_world_sizes == (2, 4)
@@ -952,7 +966,6 @@ def test_v2_read_verified_skips_whole_file_sha256_and_verified_sidecar_uses_memo
         manifest_sha256="b" * 64,
         layers=(3,),
         world_size=4,
-        bits=4,
         mtp_layer=45,
         carrier_repository="zai-org/GLM-5.3-Flash-BF16",
         carrier_revision="a6c167b62691b2bac901344b65cb651a70f53e43",
@@ -976,7 +989,6 @@ def test_v2_read_verified_skips_whole_file_sha256_and_verified_sidecar_uses_memo
         manifest_sha256="b" * 64,
         layers=(3,),
         world_size=4,
-        bits=4,
         mtp_layer=None,
         carrier_repository="zai-org/GLM-5.3-Flash-BF16",
         carrier_revision="a6c167b62691b2bac901344b65cb651a70f53e43",
@@ -985,7 +997,6 @@ def test_v2_read_verified_skips_whole_file_sha256_and_verified_sidecar_uses_memo
         per_expert=True,
         rate_set=("k2",),
         achieved_bits=2.375,
-        scale_storage="csf",
         carrier_at_root=True,
     )
     with pytest.raises(ValueError, match="SHA-256 mismatch"):

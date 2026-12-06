@@ -304,7 +304,7 @@ def test_detection_accepts_a_complete_release(build):
     release = is_trellismx_overlay(build())
     assert release is not None
     assert release.layers == _LAYERS
-    assert (release.world_size, release.bits, release.mtp_layer) == (WORLD_SIZE, BITS, MTP_LAYER)
+    assert (release.world_size, release.mtp_layer) == (WORLD_SIZE, MTP_LAYER)
     assert len(release.files) == len(release.layers) * WORLD_SIZE
     assert len(release.routed_layers) == 42
     assert release.sidecar(7, 3).path.name == "p8-layer-007-tp4-rank-3.safetensors"
@@ -1149,7 +1149,7 @@ def test_detection_accepts_the_real_release():
     assert release is not None
     assert release.manifest_sha256 == "99d189ded46416baed158b195c7f087a2ee7b37108f7596463a43db0c7808fb2"
     assert release.layers == _LAYERS
-    assert (release.world_size, release.bits, release.mtp_layer) == (WORLD_SIZE, BITS, MTP_LAYER)
+    assert (release.world_size, release.mtp_layer) == (WORLD_SIZE, MTP_LAYER)
     assert release.carrier_repository == "local-inference-lab/GLM-5.3-Flash-NVFP4"
     assert release.carrier_revision == "520de24eabf507659eaef7c70f14fd584527facc"
     assert len(release.files) == 172

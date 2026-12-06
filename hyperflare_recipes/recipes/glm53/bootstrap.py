@@ -48,10 +48,7 @@ from ignition.preparation.execution import GraphSignature
 from hyperflare_recipes.fixtures.recurrent import register_benchmark_state
 from hyperflare_recipes.components.image_specs import GLM53_IMAGE_SPEC
 from hyperflare_recipes.components.frontend_assets import verified_file_asset
-from hyperflare_recipes.components.trellismx_release import (
-    require_trellismx_mtp_support,
-    trellismx_assets_root,
-)
+from hyperflare_recipes.components.trellismx_release import require_trellismx_mtp_support
 from ignition.preparation.frontend import prepare_frontend
 from ignition.preparation.model import PreparedModel
 from ignition.preparation.rank_group import minimum_across_ranks
@@ -376,11 +373,6 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
                f"reserved={torch.cuda.memory_reserved(device) >> 20} MiB, rss={rss >> 20} MiB")
 
     snapshot = Path(snapshot).resolve()
-    # Only a rank that exports a server section needs the template: rank zero, or every rank when all
-    # ranks share one host. Ranks on other hosts export weight-only bundles.
-    template = None
-    if rank == 0 or config.hosts is None:
-        template = config.chat_template or chat_template_asset(trellismx_assets_root(snapshot))
     shard = TensorParallelShard(rank, len(config.devices))
     if (shard.world_size > 1) != (group is not None):
         raise ValueError("a GLM rank group exists exactly when more than one rank prepares")
@@ -394,6 +386,11 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
         release = is_trellismx_overlay(snapshot)
         assets_root = snapshot if release is None else release.carrier_root
         manifest = inspect_indexed_checkpoint(assets_root)
+    # Only a rank that exports a server section needs the template: rank zero, or every rank when all
+    # ranks share one host. Ranks on other hosts export weight-only bundles.
+    template = None
+    if rank == 0 or config.hosts is None:
+        template = config.chat_template or chat_template_asset(assets_root)
     from hyperflare_recipes.components.model import validate_max_position_embeddings
 
     validate_max_position_embeddings(manifest.metadata_path, config.context, recipe="GLM")

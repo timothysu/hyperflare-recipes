@@ -18,19 +18,11 @@ from __future__ import annotations
 from collections.abc import Mapping
 from pathlib import Path
 
-try:
-    from ignition.declaration import CheckpointOverlay
-    from ignition.preparation.checkpoint import (
-        checkpoint_assets_root,
-        read_overlay_manifest,
-    )
-except ImportError:
-    HAS_CHECKPOINT_OVERLAY = False
-    CheckpointOverlay = None
-    checkpoint_assets_root = None
-    read_overlay_manifest = None
-else:
-    HAS_CHECKPOINT_OVERLAY = True
+from ignition.declaration import CheckpointOverlay
+from ignition.preparation.checkpoint import (
+    checkpoint_assets_root,
+    read_overlay_manifest,
+)
 
 MANIFEST_NAME = "trellismx-manifest.json"
 MANIFEST_SCHEMA = "trellismx.hf-overlay-release.v1"
@@ -44,14 +36,6 @@ CARRIER_DIRECTORY = "carrier"
 SIDECAR_DIRECTORY = "sidecars"
 # The encoder transform the sidecars pin, which preparation reads beside them.
 TRANSFORM_PATH = "design/transform.json"
-
-
-def _require_checkpoint_overlay() -> None:
-    if not HAS_CHECKPOINT_OVERLAY:
-        raise ImportError(
-            "TrellisMX overlay checkpoints require an ignition build with CheckpointOverlay support "
-            "(ignition.declaration.CheckpointOverlay and ignition.preparation.checkpoint.read_overlay_manifest)"
-        )
 
 
 def sidecar_path(layer: int, rank: int, world_size: int) -> str:
@@ -152,26 +136,18 @@ def validate_per_expert_trellismx_manifest(manifest: Mapping[str, object]) -> No
         raise ValueError(f"per-expert TrellisMX total_sidecar_bytes must be positive int, got {total_bytes!r}")
 
 
-TRELLISMX_OVERLAY = (
-    CheckpointOverlay(
-        manifest=MANIFEST_NAME,
-        schema=MANIFEST_SCHEMA,
-        assets_subdir=CARRIER_DIRECTORY,
-        required_files=(TRANSFORM_PATH,),
-    )
-    if HAS_CHECKPOINT_OVERLAY
-    else None
+TRELLISMX_OVERLAY = CheckpointOverlay(
+    manifest=MANIFEST_NAME,
+    schema=MANIFEST_SCHEMA,
+    assets_subdir=CARRIER_DIRECTORY,
+    required_files=(TRANSFORM_PATH,),
 )
 
-TRELLISMX_PER_EXPERT_OVERLAY = (
-    CheckpointOverlay(
-        manifest=MANIFEST_NAME,
-        schema=PER_EXPERT_MANIFEST_SCHEMA,
-        assets_subdir="",
-        required_files=(),
-    )
-    if HAS_CHECKPOINT_OVERLAY
-    else None
+TRELLISMX_PER_EXPERT_OVERLAY = CheckpointOverlay(
+    manifest=MANIFEST_NAME,
+    schema=PER_EXPERT_MANIFEST_SCHEMA,
+    assets_subdir="",
+    required_files=(),
 )
 
 
@@ -182,13 +158,10 @@ def trellismx_assets_root(root: str | Path) -> Path:
     v2 per-expert releases (root-level BF16 carrier) and plain checkpoints.
     """
     resolved = Path(root).expanduser()
-    if not HAS_CHECKPOINT_OVERLAY:
-        if (resolved / MANIFEST_NAME).is_file():
-            _require_checkpoint_overlay()
-        return resolved
-    if read_overlay_manifest(resolved, TRELLISMX_PER_EXPERT_OVERLAY) is not None:
-        return resolved
-    return checkpoint_assets_root(resolved, TRELLISMX_OVERLAY)
+    v1_manifest = read_overlay_manifest(resolved, TRELLISMX_OVERLAY)
+    if v1_manifest is not None:
+        return checkpoint_assets_root(resolved, TRELLISMX_OVERLAY, manifest=v1_manifest)
+    return resolved
 
 
 def trellismx_files_present(root: str | Path, *, manifest: dict | None = None) -> bool:
@@ -197,7 +170,6 @@ def trellismx_files_present(root: str | Path, *, manifest: dict | None = None) -
     When ``manifest`` is provided, use that already-validated manifest instead of re-reading it from disk.
     """
     if manifest is None:
-        _require_checkpoint_overlay()
         per_expert = read_overlay_manifest(root, TRELLISMX_PER_EXPERT_OVERLAY)
         if per_expert is None:
             return False
@@ -209,20 +181,19 @@ def trellismx_files_present(root: str | Path, *, manifest: dict | None = None) -
         return False
     expected = expected_per_expert_sidecars()
     present = {
-        f"{SIDECAR_DIRECTORY}/{entry.name}"
+        f"{SIDECAR_DIRECTORY}/{entry.name}": entry.stat().st_size
         for entry in sidecars_dir.iterdir()
         if entry.is_file() and entry.name.endswith(".safetensors")
     }
-    if present != expected:
-        return False
-    sizes = [(sidecars_dir / Path(rel).name).stat().st_size for rel in expected]
-    if any(size <= 0 for size in sizes):
-        return False
-    return sum(sizes) == int(per_expert["total_sidecar_bytes"])
+    return (
+        set(present) == expected
+        and all(size > 0 for size in present.values())
+        and sum(present.values()) == int(per_expert["total_sidecar_bytes"])
+    )
 
 
 __all__ = [
-    "CARRIER_DIRECTORY", "HAS_CHECKPOINT_OVERLAY", "MANIFEST_NAME", "MANIFEST_SCHEMA",
+    "CARRIER_DIRECTORY", "MANIFEST_NAME", "MANIFEST_SCHEMA",
     "PER_EXPERT_FIRST_LAYER", "PER_EXPERT_LAST_LAYER", "PER_EXPERT_MANIFEST_SCHEMA",
     "PER_EXPERT_SCALE_STORAGES", "PER_EXPERT_WORLD_SIZE", "SIDECAR_DIRECTORY",
     "SUPPORTED_WORLD_SIZES", "TRANSFORM_PATH", "TRELLISMX_OVERLAY",

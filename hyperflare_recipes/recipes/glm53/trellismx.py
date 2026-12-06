@@ -164,7 +164,6 @@ class TrellisMxRelease:
     manifest_sha256: str
     layers: tuple[int, ...]
     world_size: int
-    bits: int
     mtp_layer: int | None
     carrier_repository: str
     carrier_revision: str
@@ -174,7 +173,6 @@ class TrellisMxRelease:
     per_expert: bool = False
     rate_set: tuple[str, ...] = ()
     achieved_bits: float | None = None
-    scale_storage: str = "plain"
     carrier_at_root: bool = False
 
     @property
@@ -577,7 +575,6 @@ def _is_per_expert_v2_overlay(root: Path, manifest: dict, manifest_bytes: bytes)
         manifest_sha256=hashlib.sha256(manifest_bytes).hexdigest(),
         layers=layers,
         world_size=WORLD_SIZE,
-        bits=4 if "k4" in seen_rates else 3,
         mtp_layer=None,
         carrier_repository="zai-org/GLM-5.3-Flash-BF16",
         carrier_revision="a6c167b62691b2bac901344b65cb651a70f53e43",
@@ -586,7 +583,6 @@ def _is_per_expert_v2_overlay(root: Path, manifest: dict, manifest_bytes: bytes)
         per_expert=True,
         rate_set=ordered_rates,
         achieved_bits=float(manifest.get("achieved_bits", 0.0)),
-        scale_storage=scale_storage,
         carrier_at_root=True,
     )
 
@@ -664,7 +660,7 @@ def is_trellismx_overlay(root: str | Path) -> TrellisMxRelease | None:
 
     return TrellisMxRelease(
         root=root, manifest_sha256=hashlib.sha256(manifest_bytes).hexdigest(),
-        layers=layers, world_size=WORLD_SIZE, bits=BITS, mtp_layer=MTP_LAYER,
+        layers=layers, world_size=WORLD_SIZE, mtp_layer=MTP_LAYER,
         carrier_repository=repository, carrier_revision=revision, files=files, transform_sha256=transform_sha256)
 
 

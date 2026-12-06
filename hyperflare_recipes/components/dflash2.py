@@ -503,7 +503,11 @@ class PreparedDraft:
         self.local_logit_shape = (head_rows, scratch.local_vocabulary_size)
         c = weights.config.draft
         if templates is None:
-            kv_dtype = pool.reserved_region("draft0.key").dtype
+            kv_dtype = (
+                pool.reserved_region("draft0.key").dtype
+                if (pool is not None and weights.draft.layers)
+                else torch.float8_e4m3fn
+            )
             s = _draft_templates(weights.config.draft, weights.shard, scratch, embedding.device,
                                  examples=examples, kv_dtype=kv_dtype)
         else:
@@ -535,9 +539,15 @@ class PreparedDraft:
             self.layers.append((_norm(layer.input_norm, c.text["rms_norm_eps"]), conv["attention_conv"], attention,
                 _norm(layer.post_attention_norm, c.text["rms_norm_eps"]), conv["mlp_conv"], mlp, reduction))
         self.norm = _norm(weights.draft.norm, c.text["rms_norm_eps"])
+        from hyperflare_recipes.components.draft_sampling import DRAFT_CANDIDATES
+
         self.embedding_norm = (None if embedding_norm_weight is None
                                else _norm(embedding_norm_weight, c.text["rms_norm_eps"]))
         self.top_k = c.text["dflash_config"]["selector_top_k"] if shortlist_top_k is None else int(shortlist_top_k)
+        if not 1 <= self.top_k <= DRAFT_CANDIDATES:
+            raise ValueError(
+                f"DFlash2 shortlist top_k must be in [1, {DRAFT_CANDIDATES}], got {self.top_k}"
+            )
         self.world_size = weights.shard.world_size
         self.shortlist_output = bool(shortlist_only)
         head_hidden = s.hidden[:head_rows]
@@ -570,9 +580,10 @@ class PreparedDraft:
             self.shortlist_cols = 0
             self.shortlist_gather = None
         post_softcap = final_logit_softcapping if selector_softcap_mode == "after_correction" else None
+        selector_kwargs = {"workspace": workspace} if workspace is not None else {}
         self.selector = PreparedCandidateSelector(head_hidden.view(rows, output_positions, s.hidden.shape[-1]),
             weights.draft.selector, top_k=self.top_k, session=session,
-            name=name + ".selector", workspace=workspace,
+            name=name + ".selector", **selector_kwargs,
             post_softcap=post_softcap, valid_vocabulary=valid_vocab).functional(session=session)
         self.block_size = scratch.block_size
         self.hidden_size = scratch.hidden_size

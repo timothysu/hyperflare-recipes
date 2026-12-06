@@ -150,7 +150,7 @@ def test_glm53_preparation_config_dflash2_and_8192_terminal_prefill(tmp_path):
     )
     assert cfg.prefill_capacities[-1] == 8192
     assert terminal_prefill_capacities(cfg.prefill_capacities, has_terminal_op=True) == tuple(
-        c for c in cfg.prefill_capacities if c > 128
+        c for c in cfg.prefill_capacities if c > 256
     )
     assert terminal_prefill_capacities(cfg.prefill_capacities, has_terminal_op=False) == ()
     # DFlash2 does not reserve extra MTP draft pages.
@@ -422,13 +422,12 @@ def test_glm53_dflash2_8192_export_cli_dry_run_cpu(monkeypatch, tmp_path):
         "glm-5.3-flash-trellismx-2375-qec",
         "--gpus", "0,1",
         "--speculative-method", "dflash2",
-        "--mtp-only",
         "--prefill-chunk-size", "8192",
     ])
     assert args.command == "export"
     assert args.model == "glm-5.3-flash-trellismx-2375-qec"
     assert args.speculative_method == "dflash2"
-    assert args.mtp_only is True
+    assert args.include_no_mtp is False
     assert args.prefill_chunk_size == 8192
 
     gpus = tuple(
@@ -437,7 +436,7 @@ def test_glm53_dflash2_8192_export_cli_dry_run_cpu(monkeypatch, tmp_path):
         for index in range(2)
     )
     spec = SpeculationParameters(
-        draft_tokens=5, token_capacity=128, method=args.speculative_method, mtp_only=args.mtp_only,
+        draft_tokens=5, token_capacity=128, method=args.speculative_method, mtp_only=not args.include_no_mtp,
         max_draft_tokens=7, supported_methods=("mtp", "dflash2"),
     )
     params = replace(
@@ -491,9 +490,9 @@ def test_glm53_dflash2_8192_export_cli_dry_run_cpu(monkeypatch, tmp_path):
     assert config.mtp_only is True
     assert config.speculative_method == "dflash2"
     assert config.prefill_chunk_size == 8192
-    assert config.prefill_capacities == (128, 256, 512, 1024, 2048, 3072, 4096, 5120, 6144, 7168, 8192)
+    assert config.prefill_capacities == (256, 512, 1024, 2048, 4096, 6144, 8192)
     assert terminal_prefill_capacities(config.prefill_capacities, has_terminal_op=True) == (
-        256, 512, 1024, 2048, 3072, 4096, 5120, 6144, 7168, 8192,
+        512, 1024, 2048, 4096, 6144, 8192,
     )
     assert config.online_mxfp8 is False
     assert config.stream_overlap is True
@@ -569,10 +568,10 @@ def test_glm53_dflash2_w8_and_pcie_reduce_tokens_cpu(tmp_path):
         "--gpus", "0,1",
         "--speculative-method", "dflash2",
         "--mtp-draft-tokens", "7",
-        "--mtp-only",
         "--prefill-chunk-size", "8192",
     ])
     assert args.mtp_draft_tokens == 7
+    assert args.include_no_mtp is False
     params = replace(
         model.recipe.parameters,
         max_concurrency=32,
@@ -581,7 +580,7 @@ def test_glm53_dflash2_w8_and_pcie_reduce_tokens_cpu(tmp_path):
             draft_tokens=args.mtp_draft_tokens,
             token_capacity=128,
             method=args.speculative_method,
-            mtp_only=args.mtp_only,
+            mtp_only=not args.include_no_mtp,
             max_draft_tokens=7,
             supported_methods=("mtp", "dflash2"),
         ),
@@ -597,7 +596,7 @@ def test_glm53_dflash2_w8_and_pcie_reduce_tokens_cpu(tmp_path):
     )
     assert planned.fits is True
     assert planned.speculation is not None
-    assert planned.speculation.widths == (1, 2, 3, 4, 5, 6, 7, 8)
+    assert planned.speculation.widths == (1, 2, 4, 8)
     assert planned.parameters.online_mxfp8.enabled is False
 
     cfg_8k = _make_config(
@@ -611,7 +610,7 @@ def test_glm53_dflash2_w8_and_pcie_reduce_tokens_cpu(tmp_path):
         prompt_logprobs=True,
         context_parallel=True,
     )
-    assert cfg_8k.speculative_widths == (1, 2, 3, 4, 5, 6, 7, 8)
+    assert cfg_8k.speculative_widths == (1, 2, 4, 8)
     assert _pcie_reduce_tokens(cfg_8k, sample_rows=128, draft_rows=32 * 8) == 512
 
     cfg_small_chunk = _make_config(
@@ -842,7 +841,6 @@ def test_glm53_dflash2_row_shard_16k_32k_cli_and_config_cpu(chunk, tmp_path):
         "--gpus", "0,1",
         "--speculative-method", "dflash2",
         "--mtp-draft-tokens", "7",
-        "--mtp-only",
         "--prefill-chunk-size", str(chunk),
         "--row-shard-prefill",
         "--row-shard-attention",

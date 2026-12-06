@@ -783,16 +783,6 @@ class PreparedDecoder:
                     )
         if channel_token is not None:
             order_barrier(value, [channel_token])
-        if capture is not None and (n_layers - 1) in self.context_layers:
-            col = self.context_layers.index(n_layers - 1) * 4096
-            if self.shard_rows is not None:
-                self._capture_sharded_parts(language, capture, (value,), col)
-            else:
-                self.context_capture(
-                    capture,
-                    language.hc_head(value[:, None]).squeeze(1),
-                    col,
-                )
         capture_aux = (
             self._finalize_sharded_capture(capture)
             if self.shard_rows is not None else (None if capture is None else capture[0])
@@ -895,9 +885,6 @@ class PreparedDecoder:
             else:
                 incoming, pending_mlp_b = result
         order_barrier(incoming[0], [channel_token])
-        if capture is not None and (n_layers - 1) in self.context_layers:
-            col = self.context_layers.index(n_layers - 1) * 4096
-            self._capture_sharded_parts(language, capture, incoming, col)
         capture_aux = self._finalize_sharded_capture(capture)
         if not self.need_final_norm:
             return None, None, capture_aux, records

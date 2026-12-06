@@ -65,6 +65,8 @@ class PreparedTarget:
         self.rows = metadata.starts.numel()
         self.blocks = metadata.page_table.shape[1]
         self.width = metadata.max_query_tokens
+        if self.width > 8:
+            raise ValueError(f"GLM-5.3 DFlash2 target verification supports width at most 8, got {self.width}")
         self.verification_columns = 8 if self.width > 1 else 1
         device = metadata.token_ids.device
         target_meta = DecoderMetadata.allocate(
