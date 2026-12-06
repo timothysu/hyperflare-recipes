@@ -820,18 +820,26 @@ def test_inspect_replacement_validates_optional_manifest_files_field(tmp_path):
     """inspect_replacement accepts absent or consistent manifest['files'] and rejects malformed entries."""
     from dataclasses import replace as dc_replace
     from ignition.errors import UsageError
-    from hyperflare_recipes.components.trellismx_release import MANIFEST_NAME, PER_EXPERT_MANIFEST_SCHEMA
+    from hyperflare_recipes.components.trellismx_release import (
+        MANIFEST_NAME,
+        PER_EXPERT_MANIFEST_SCHEMA,
+        expected_per_expert_sidecars,
+    )
     from hyperflare_recipes.recipes.glm53.recipe import (
         _TRELLISMX_PER_EXPERT_CHECKPOINT,
         inspect_replacement,
     )
+
+    expected_paths = sorted(expected_per_expert_sidecars())
+    valid_files = [{"path": path, "bytes": 10} for path in expected_paths]
+    total_sidecar_bytes = 10 * len(expected_paths)
 
     base_manifest = {
         "schema": PER_EXPERT_MANIFEST_SCHEMA,
         "counts": {"k2": 100, "p25": 200, "k3": 300, "k4": 400},
         "assignment_sha256": "a" * 64,
         "scale_storage": "csf",
-        "total_sidecar_bytes": 1000,
+        "total_sidecar_bytes": total_sidecar_bytes,
     }
     carrier_bytes = 5000
 
@@ -842,29 +850,42 @@ def test_inspect_replacement_validates_optional_manifest_files_field(tmp_path):
     repl = dc_replace(_TRELLISMX_PER_EXPERT_CHECKPOINT, repository="example/repo", stored_bytes=carrier_bytes)
     updated = inspect_replacement(d_absent, repl)
     assert updated is not None
-    assert updated.stored_bytes == carrier_bytes + 1000
+    assert updated.stored_bytes == carrier_bytes + total_sidecar_bytes
 
-    # Valid "files" summing to total_sidecar_bytes: preserves core-summed stored_bytes without double-counting.
+    # Valid 168-sidecar "files" summing to total_sidecar_bytes: preserves core-summed stored_bytes without double-counting.
     d_valid = tmp_path / "valid"
     d_valid.mkdir()
-    (d_valid / MANIFEST_NAME).write_text(
-        json.dumps({**base_manifest, "files": [{"path": "sidecars/a.safetensors", "bytes": 400}, {"path": "sidecars/b.safetensors", "bytes": 600}]})
+    (d_valid / MANIFEST_NAME).write_text(json.dumps({**base_manifest, "files": valid_files}))
+    repl_with_files = dc_replace(
+        _TRELLISMX_PER_EXPERT_CHECKPOINT,
+        repository="example/repo",
+        stored_bytes=carrier_bytes + total_sidecar_bytes,
     )
-    repl_with_files = dc_replace(_TRELLISMX_PER_EXPERT_CHECKPOINT, repository="example/repo", stored_bytes=carrier_bytes + 1000)
     updated_valid = inspect_replacement(d_valid, repl_with_files)
     assert updated_valid is not None
-    assert updated_valid.stored_bytes == carrier_bytes + 1000
+    assert updated_valid.stored_bytes == carrier_bytes + total_sidecar_bytes
 
-    # Malformed "files" values or sum mismatch raise UsageError instead of falling back.
+    # Malformed "files" values, incomplete/extra/duplicate paths, or sum mismatch raise UsageError.
+    missing_one = valid_files[:-1]
+    duplicate_one = [*valid_files[:-1], valid_files[0]]
+    duplicate_extra = [*valid_files, valid_files[0]]
+    extra_one = [*valid_files, {"path": "sidecars/extra.safetensors", "bytes": 10}]
+    wrong_sum = [*valid_files[:-1], {"path": expected_paths[-1], "bytes": 9}]
+    bad_path = [*valid_files[:-1], {"path": "../escape.safetensors", "bytes": 10}]
     for idx, bad_files in enumerate((
         None,
         [],
         {},
         ["not-a-dict"],
-        [{"path": "sidecars/a.safetensors", "bytes": True}],
-        [{"path": "sidecars/a.safetensors", "bytes": 0}],
-        [{"path": "sidecars/a.safetensors", "bytes": -5}],
-        [{"path": "sidecars/a.safetensors", "bytes": 999}],
+        [{"path": expected_paths[0], "bytes": True}],
+        [{"path": expected_paths[0], "bytes": 0}],
+        [{"path": expected_paths[0], "bytes": -5}],
+        missing_one,
+        duplicate_one,
+        duplicate_extra,
+        extra_one,
+        wrong_sum,
+        bad_path,
     )):
         d_bad = tmp_path / f"bad_{idx}"
         d_bad.mkdir()

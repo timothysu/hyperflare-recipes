@@ -37,6 +37,7 @@ from ignition.preparation.bootstrap import common_preparation_kwargs
 from hyperflare_recipes.components.trellismx_release import (
     TRELLISMX_OVERLAY,
     TRELLISMX_PER_EXPERT_OVERLAY,
+    expected_per_expert_sidecars,
     require_trellismx_mtp_support,
     trellismx_files_present,
     validate_per_expert_trellismx_manifest,
@@ -278,13 +279,10 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
     overlay = getattr(plan.checkpoint, "overlay", None)
     if method == "mtp":
         require_trellismx_mtp_support(overlay is not TRELLISMX_PER_EXPERT_OVERLAY, plan.checkpoint.alias)
-    resolved_snapshot = Path(snapshot).resolve()
-    if overlay is None:
-        assets_root = resolved_snapshot
-    else:
-        from ignition.preparation.checkpoint import checkpoint_assets_root
+    from ignition.preparation.checkpoint import checkpoint_assets_root
 
-        assets_root = checkpoint_assets_root(resolved_snapshot, overlay)
+    resolved_snapshot = Path(snapshot).resolve()
+    assets_root = checkpoint_assets_root(resolved_snapshot, overlay)
     if (method == "mtp" and overlay is None
             and any(gpu.capability == (10, 3) for gpu in plan.gpus)):
         from ignition.preparation.quantization import quantized_layers
@@ -342,12 +340,31 @@ def inspect_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint |
         files = manifest["files"]
         if not isinstance(files, list) or not files:
             raise UsageError(f"{metadata} manifest 'files' must be a nonempty list")
+        listed_paths = []
         listed_bytes = 0
         for entry in files:
+            path = entry.get("path") if isinstance(entry, dict) else None
             size = entry.get("bytes") if isinstance(entry, dict) else None
+            if (
+                not isinstance(path, str)
+                or not path
+                or Path(path).is_absolute()
+                or ".." in Path(path).parts
+            ):
+                raise UsageError(f"{metadata} manifest file entry {entry!r} has invalid 'path'")
             if type(size) is not int or size <= 0:
                 raise UsageError(f"{metadata} manifest file entry {entry!r} has invalid 'bytes'")
+            listed_paths.append(path)
             listed_bytes += size
+        expected = expected_per_expert_sidecars()
+        if len(listed_paths) != len(set(listed_paths)) or set(listed_paths) != expected:
+            missing = expected - set(listed_paths)
+            unexpected = set(listed_paths) - expected
+            repeated = {path for path in listed_paths if listed_paths.count(path) > 1}
+            raise UsageError(
+                f"{metadata} manifest 'files' must list each of the 168 per-expert sidecars once:"
+                f" missing {len(missing)}, unexpected {len(unexpected)}, repeated {len(repeated)}"
+            )
         if listed_bytes != sidecar_bytes:
             raise UsageError(
                 f"{metadata} manifest files sum to {listed_bytes} bytes, disagreeing with total_sidecar_bytes {sidecar_bytes}"

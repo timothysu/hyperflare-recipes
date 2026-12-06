@@ -73,7 +73,7 @@ def _sm120_96g_gpus(count: int):
 def test_glm53_online_mxfp8_disabled_and_dflash2_planning():
     from dataclasses import replace
     from ignition import planning
-    from ignition.parameters import SpeculationParameters, VisionParameters
+    from ignition.parameters import SpeculationParameters
 
     assert PreparationConfig().online_mxfp8 is False
     assert "dflash2" in RECIPE.speculative_methods
@@ -405,7 +405,6 @@ def test_glm53_dflash2_8192_export_cli_dry_run_cpu(monkeypatch, tmp_path):
     from types import SimpleNamespace
 
     from hyperflare_recipes.recipes import recipes, resolve
-    from hyperflare_recipes.recipes.glm53 import bootstrap as glm_bootstrap
     from hyperflare_recipes.recipes.glm53 import contract as glm_contract
     from hyperflare_recipes.recipes.glm53 import recipe as glm_recipe
     from hyperflare_recipes.recipes.glm53.pool import continuation_layout
@@ -1374,3 +1373,53 @@ def test_dflash2_round_rebind_pages_hook_and_no_dead_prefill_cpu():
     op.decoder = None
     op.rebind_pages(128)
     assert rebound == ["rebound"]
+
+
+def test_is_modelopt_mxfp8_handles_nested_and_flat_layouts():
+    """_is_modelopt_mxfp8 accepts nested and flat ModelOpt MXFP8 schemas and rejects others."""
+    from hyperflare_recipes.components.dflash2_weights import _is_modelopt_mxfp8
+
+    assert _is_modelopt_mxfp8({
+        "quantization_config": {
+            "quant_method": "modelopt",
+            "quantization": {"quant_algo": "MXFP8", "kv_cache_quant_algo": None},
+        }
+    })
+    assert _is_modelopt_mxfp8({
+        "quantization_config": {
+            "quant_method": "modelopt",
+            "quant_algo": "MXFP8",
+            "kv_cache_quant_algo": None,
+        }
+    })
+    assert not _is_modelopt_mxfp8({
+        "quantization_config": {
+            "quant_method": "modelopt",
+            "quant_algo": "MXFP8",
+            "kv_cache_quant_algo": "FP8",
+        }
+    })
+    assert not _is_modelopt_mxfp8({
+        "quantization_config": {
+            "quant_method": "modelopt",
+            "quantization": {"quant_algo": "MXFP8", "kv_cache_quant_algo": "FP8"},
+        }
+    })
+    assert not _is_modelopt_mxfp8({
+        "quantization_config": {
+            "quant_method": "modelopt",
+            "kv_cache_quant_algo": "FP8",
+            "quantization": {"quant_algo": "MXFP8", "kv_cache_quant_algo": None},
+        }
+    })
+    assert not _is_modelopt_mxfp8({
+        "quantization_config": {"quant_method": "modelopt", "quantization": None}
+    })
+    assert not _is_modelopt_mxfp8({
+        "quantization_config": {"quant_method": "modelopt", "quantization": "MXFP8"}
+    })
+    assert not _is_modelopt_mxfp8({
+        "quantization_config": {"quant_method": "modelopt", "quant_algo": "NVFP4"}
+    })
+    assert not _is_modelopt_mxfp8({"quantization_config": {"quant_method": "fp8", "quant_algo": "MXFP8"}})
+    assert not _is_modelopt_mxfp8({})

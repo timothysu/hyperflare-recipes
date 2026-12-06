@@ -26,9 +26,10 @@ def _is_modelopt_mxfp8(text):
     quant = text.get("quantization_config")
     if not isinstance(quant, dict) or quant.get("quant_method") != "modelopt":
         return False
-    inner = quant.get("quantization")
-    return (isinstance(inner, dict) and inner.get("quant_algo") == "MXFP8"
-            and inner.get("kv_cache_quant_algo") is None)
+    inner = quant.get("quantization") if isinstance(quant.get("quantization"), dict) else quant
+    return (inner.get("quant_algo") == "MXFP8"
+            and inner.get("kv_cache_quant_algo") is None
+            and quant.get("kv_cache_quant_algo") is None)
 
 
 class _DraftWeightLoader(DirectWeightLoader):
@@ -123,6 +124,9 @@ class DraftWeights:
                     (q_range, kv_range, kv_range),
                 )
                 if mxfp8:
+                    # Packed MXFP8 qkv weights use swizzled block-scaled layouts that cannot be
+                    # row-sliced directly; collect k_proj/v_proj prefixes to build context_kv via
+                    # load_linear_group below.
                     kv_prefixes.extend((f"{p}.self_attn.k_proj", f"{p}.self_attn.v_proj"))
                 else:
                     context_kv = qkv[q_range[1] - q_range[0]:]
