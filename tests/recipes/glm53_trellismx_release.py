@@ -26,12 +26,26 @@ def _release() -> Path:
     return resolve("glm-5.3-flash-trellismx").snapshot(hub_cache)
 
 
-from hyperflare_recipes.components.trellismx_release import trellismx_assets_root
+from hyperflare_recipes.components.trellismx_release import CARRIER_DIRECTORY, trellismx_assets_root
 
 RELEASE = _release()
-CARRIER = trellismx_assets_root(RELEASE)
+if VARIABLE in os.environ:
+    CARRIER = trellismx_assets_root(RELEASE)
+    _RELEASE_AVAILABLE = True
+else:
+    try:
+        CARRIER = trellismx_assets_root(RELEASE)
+    except ValueError:
+        # A metadata-only HF hub cache snapshot (for example from `ignition plan`) has
+        # trellismx-manifest.json without downloaded carrier weights and is not a local release.
+        CARRIER = RELEASE / CARRIER_DIRECTORY
+        _RELEASE_AVAILABLE = False
+    else:
+        _RELEASE_AVAILABLE = RELEASE.is_dir() and (
+            (CARRIER / "model.safetensors.index.json").is_file() or (CARRIER / "model.safetensors").is_file()
+        )
 requires_release = pytest.mark.skipif(
-    VARIABLE not in os.environ and not RELEASE.is_dir(),
+    VARIABLE not in os.environ and not _RELEASE_AVAILABLE,
     reason=f"the GLM-5.3 Flash TrellisMX release is not available; set {VARIABLE} to its root")
 requires_cuda = pytest.mark.skipif(
     os.environ.get("FLARE_RUN_CUDA_TESTS") != "1",
