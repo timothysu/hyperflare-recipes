@@ -1489,6 +1489,8 @@ class TieredExpertExtentPacker:
         device: torch.device,
         manifest_sha256: str,
         options: Any = None,
+        layer_loader: Callable[[], tuple[Mapping[str, torch.Tensor], Mapping[str, str]]] | None = None,
+        sidecar_layer: int | None = None,
     ) -> OffloadedTrellisLayer:
         """Stream variable-rate TrellisMX bitstreams to 4 KiB segments and persist inline-CSF scales."""
         import contextlib
@@ -1503,9 +1505,6 @@ class TieredExpertExtentPacker:
             raise ValueError(
                 f"TrellisMX layers must be ingested in order: expected {len(self.trellis_layers)}, got {layer_idx}"
             )
-        sidecar_path = Path(sidecar_dir) / f"layer-{layer_idx:03d}-rank-{self.config.rank}.safetensors"
-        if not sidecar_path.is_file():
-            raise FileNotFoundError(f"Missing TrellisMX sidecar for offloaded layer {layer_idx}: {sidecar_path}")
 
         H = self.config.hidden_size
         I = self.config.intermediate_size
@@ -1513,8 +1512,7 @@ class TieredExpertExtentPacker:
         if (H % 16) != 0 or (I % 16) != 0:
             raise ValueError(f"TrellisMX requires H and I divisible by 16; got H={H}, I={I}")
 
-        with safe_open(str(sidecar_path), framework="pt", device="cpu") as f:
-            metadata = dict(f.metadata() or {})
+        def _process_loaded(metadata: dict[str, str], all_keys: list[str], get_tensor: Callable[[str], torch.Tensor]):
             rate_set = normalize_rate_set(metadata["rate_set"])
             rate_bytes = tuple(
                 3 * (H // 16) * (I // 16) * RATE_TILE_U32[name] * 4 for name in rate_set
@@ -1535,12 +1533,11 @@ class TieredExpertExtentPacker:
                         f"TrellisMX layer {layer_idx} rate_set {rate_set} differs from layer 0 {self._trellis_rate_set}"
                     )
 
-            all_keys = list(f.keys())
             scale_tensors: dict[str, torch.Tensor] = {}
             for k in all_keys:
                 if k.startswith(("w13_trellis_", "w2_trellis_")) or k in ("w13_trellis", "w2_trellis"):
                     continue
-                scale_tensors[k] = f.get_tensor(k)
+                scale_tensors[k] = get_tensor(k)
 
             expert_rate_u8 = scale_tensors["expert_rate_u8"]
             expert_slot_u16 = scale_tensors["expert_slot_u16"]
@@ -1557,12 +1554,12 @@ class TieredExpertExtentPacker:
                 ):
                     self._open_next_segment()
                 w13_banks = {
-                    name: f.get_tensor(f"w13_trellis_{name}")
+                    name: get_tensor(f"w13_trellis_{name}")
                     for name in rate_set
                     if f"w13_trellis_{name}" in all_keys
                 }
                 w2_banks = {
-                    name: f.get_tensor(f"w2_trellis_{name}")
+                    name: get_tensor(f"w2_trellis_{name}")
                     for name in rate_set
                     if f"w2_trellis_{name}" in all_keys
                 }
@@ -1585,6 +1582,20 @@ class TieredExpertExtentPacker:
                     self._dir_entries.append((self._cur_seg_idx, self._cur_seg_offset, nb))
                     self._cur_seg_offset += nb
                 del w13_banks, w2_banks
+            return scale_tensors
+
+        if layer_loader is not None:
+            loaded_tensors, loaded_meta = layer_loader()
+            metadata = dict(loaded_meta)
+            scale_tensors = _process_loaded(metadata, list(loaded_tensors.keys()), loaded_tensors.__getitem__)
+            del loaded_tensors
+        else:
+            sidecar_path = Path(sidecar_dir) / f"layer-{layer_idx:03d}-rank-{self.config.rank}.safetensors"
+            if not sidecar_path.is_file():
+                raise FileNotFoundError(f"Missing TrellisMX sidecar for offloaded layer {layer_idx}: {sidecar_path}")
+            with safe_open(str(sidecar_path), framework="pt", device="cpu") as f:
+                metadata = dict(f.metadata() or {})
+                scale_tensors = _process_loaded(metadata, list(f.keys()), f.get_tensor)
 
         # Build external-pool P8 runtime in a transient pool & persist only its resident scales/vectors.
         storage = active_core_storage()
@@ -1599,7 +1610,7 @@ class TieredExpertExtentPacker:
             dummy_pool = torch.empty((dummy_min_bytes,), dtype=torch.uint8, device=device)
             p8_rt = P8NativeTPMoE(
                 P8TensorSource(scale_tensors, metadata),
-                layer=layer_idx,
+                layer=layer_idx if sidecar_layer is None else int(sidecar_layer),
                 tp_rank=self.config.rank,
                 world_size=self.config.world_size,
                 device=device,
@@ -1851,14 +1862,15 @@ class TieredMoeRuntime:
 
         # 2. Persistent completion slots, directory metadata, and startup status buffer
         self.num_rates = len(self.layout.rate_bytes) if self.is_trellis_p8 else 1
-        dir_meta_len = 16 + 4 * L * (1 + self.num_rates) if self.is_trellis_p8 else (16 + 4 * L)
+        dir_meta_len = 16 + 4 * L * (1 + self.num_rates) + 1 if self.is_trellis_p8 else (16 + 4 * L)
         self.device_completions = persistent_zeros((config.completion_slots,), dtype=torch.int64, device=self.device)
         self.dir_meta = persistent_zeros((dir_meta_len,), dtype=torch.int64, device=self.device)
         self.init_status = persistent_zeros((1,), dtype=torch.int32, device=self.device)
 
         # 3. Persistent 3-tier directory state (~10 MiB total across L * E experts and max_slots)
-        self.max_vram_slots = total_experts
-        self.max_ram_slots = total_experts
+        # Reserve +L*num_rates slot entries in variable-rate mode for per-(layer, rate) clean/spare swap slots.
+        self.max_vram_slots = total_experts + (L * self.num_rates if self.is_trellis_p8 else 0)
+        self.max_ram_slots = total_experts + (L * self.num_rates if self.is_trellis_p8 else 0)
         self.vram_slot = persistent_copy(torch.full((total_experts,), -1, dtype=torch.int32, device=self.device))
         self.ram_slot = persistent_copy(torch.full((total_experts,), -1, dtype=torch.int32, device=self.device))
         self.inflight_slot = persistent_copy(torch.full((total_experts,), -1, dtype=torch.int32, device=self.device))

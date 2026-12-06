@@ -2503,3 +2503,155 @@ def test_tiered_moe_cuda_bounded_lfu_lru_scan_resistance(kernel_mod):
     finally:
         worker.stop()
         control.close()
+
+
+def test_tiered_moe_cuda_varrate_disjoint_full_zero_nvme(kernel_mod):
+    """Verify variable-rate disjoint_full VRAM+RAM tiering achieves 0 NVMe reads and bit-exact D2H swaps."""
+    device = torch.device("cuda:0")
+    mod = kernel_mod
+    compute_stream = torch.cuda.Stream(device=device)
+
+    L, E, num_rates = 2, 24, 4
+    rate_bytes_list = [12288, 16384, 24576, 36864]
+    max_slab = max(rate_bytes_list)
+    rate_bytes = torch.tensor(rate_bytes_list, dtype=torch.int64, device=device)
+    per_layer_rates = [0] * 8 + [1] * 8 + [2] * 6 + [3] * 2
+    expert_rate_all = torch.tensor(per_layer_rates * L, dtype=torch.int32, device=device)
+    total_model_bytes = sum(rate_bytes_list[r] for r in per_layer_rates) * L
+
+    disk_slabs = torch.zeros((L * E, max_slab), dtype=torch.uint8)
+    for idx in range(L * E):
+        nb = rate_bytes_list[per_layer_rates[idx % E]]
+        vals = torch.arange(nb, dtype=torch.int64)
+        disk_slabs[idx, :nb] = ((vals * 31 + idx * 17 + 7) % 251).to(torch.uint8)
+
+    s_active = 8
+    bypass_bytes = s_active * max_slab
+    dev_pool_bytes = ((bypass_bytes + int(total_model_bytes * 0.62) + 4095) // 4096) * 4096
+    host_pool_bytes = ((int(total_model_bytes * 0.58) + 4095) // 4096) * 4096
+    assert host_pool_bytes < total_model_bytes
+
+    ring_capacity, completion_slots = 128, 512
+    control = MappedHostAllocation((256 + ring_capacity * 64 + completion_slots * 8,), torch.uint8, device)
+    control.host_view.zero_()
+    device_pool = torch.zeros((dev_pool_bytes,), dtype=torch.uint8, device=device)
+    device_completions = torch.zeros((completion_slots,), dtype=torch.int64, device=device)
+    dir_meta = torch.zeros((16 + 4 * L * (1 + num_rates) + 1,), dtype=torch.int64, device=device)
+    status_out = torch.zeros((1,), dtype=torch.int32, device=device)
+    layer_weights = torch.full((L,), 1.0 / L, dtype=torch.float32, device=device)
+    priority_order = torch.arange(E, dtype=torch.int32, device=device).repeat(L, 1).contiguous()
+
+    total_exp = L * E
+    max_slots = total_exp + L * num_rates
+    vram_slot_byte_off = torch.zeros((max_slots,), dtype=torch.int64, device=device)
+    ram_slot_byte_off = torch.zeros((max_slots,), dtype=torch.int64, device=device)
+    vram_slot = torch.full((total_exp,), -1, dtype=torch.int32, device=device)
+    ram_slot = torch.full((total_exp,), -1, dtype=torch.int32, device=device)
+    inflight_slot = torch.full((total_exp,), -1, dtype=torch.int32, device=device)
+    inflight_is_bypass = torch.zeros((total_exp,), dtype=torch.int32, device=device)
+    inflight_comp = torch.full((total_exp,), -1, dtype=torch.int32, device=device)
+    inflight_cookie = torch.zeros((total_exp,), dtype=torch.int64, device=device)
+    ram_inflight_slot = torch.full((total_exp,), -1, dtype=torch.int32, device=device)
+    ram_inflight_comp = torch.full((total_exp,), -1, dtype=torch.int32, device=device)
+    ram_inflight_cookie = torch.zeros((total_exp,), dtype=torch.int64, device=device)
+    admit_score = torch.zeros((total_exp,), dtype=torch.int32, device=device)
+    vram_owner = torch.full((max_slots,), -1, dtype=torch.int32, device=device)
+    vram_last_use = torch.zeros((max_slots,), dtype=torch.int64, device=device)
+    vram_pin_step = torch.zeros((max_slots,), dtype=torch.int64, device=device)
+    vram_slot_comp = torch.full((max_slots,), -1, dtype=torch.int32, device=device)
+    vram_slot_cookie = torch.zeros((max_slots,), dtype=torch.int64, device=device)
+    ram_owner = torch.full((max_slots,), -1, dtype=torch.int32, device=device)
+    ram_last_use = torch.zeros((max_slots,), dtype=torch.int64, device=device)
+    ram_slot_comp = torch.full((max_slots,), -1, dtype=torch.int32, device=device)
+    ram_slot_cookie = torch.zeros((max_slots,), dtype=torch.int64, device=device)
+
+    worker = _HostTransferWorker(
+        control=control, device_pool=device_pool, device_completions=device_completions,
+        disk_slabs=disk_slabs, host_pool_bytes=host_pool_bytes,
+        ring_capacity=ring_capacity, completion_slots=completion_slots, use_device_completions=True,
+    )
+    worker.start()
+    try:
+        with torch.cuda.stream(compute_stream):
+            mod.tiered_moe_init_varrate(
+                control.device_view, device_completions, dir_meta,
+                layer_weights, priority_order, expert_rate_all, rate_bytes,
+                vram_slot_byte_off, ram_slot_byte_off,
+                vram_slot, ram_slot,
+                inflight_slot, inflight_is_bypass, inflight_comp, inflight_cookie,
+                ram_inflight_slot, ram_inflight_comp, ram_inflight_cookie,
+                admit_score,
+                vram_owner, vram_last_use, vram_pin_step, vram_slot_comp, vram_slot_cookie,
+                ram_owner, ram_last_use, ram_slot_comp, ram_slot_cookie,
+                status_out, L, E, num_rates, max_slots, max_slots, s_active, s_active,
+            )
+        compute_stream.synchronize()
+        worker.wait_idle()
+        assert status_out.item() == 0
+        assert (dir_meta[16 + 4 * L * (1 + num_rates)].item() & 1) == 1
+        vs_cpu = vram_slot.cpu().tolist()
+        rs_cpu = ram_slot.cpu().tolist()
+        for idx in range(total_exp):
+            assert (vs_cpu[idx] >= 0) ^ (rs_cpu[idx] >= 0), f"expert {idx} not exclusively placed: v={vs_cpu[idx]} r={rs_cpu[idx]}"
+
+        cmds_after_init = len(worker.commands_seen)
+
+        active_count = torch.zeros((1,), dtype=torch.int32, device=device)
+        active_ids = torch.zeros((s_active,), dtype=torch.int32, device=device)
+        gather_slots = torch.zeros((s_active,), dtype=torch.int32, device=device)
+        wait_comp = torch.full((s_active,), -1, dtype=torch.int32, device=device)
+        wait_cookies = torch.zeros((s_active,), dtype=torch.int64, device=device)
+        w13_base_up = torch.zeros((2 * E,), dtype=torch.int64, device=device)
+        w2_base = torch.zeros((E,), dtype=torch.int64, device=device)
+        out_ids = torch.zeros((1, 4), dtype=torch.int32, device=device)
+        out_w = torch.zeros((1, 4), dtype=torch.float32, device=device)
+        rw = torch.full((1, 4), 0.25, dtype=torch.float32, device=device)
+
+        for step in range(30):
+            layer = step % L
+            base_e = ((step // 2) * 4) % E
+            eids = [(base_e + k) % E for k in range(4)]
+            rids = torch.tensor([eids], dtype=torch.int32, device=device)
+            with torch.cuda.stream(compute_stream):
+                mod.tiered_moe_demand_and_remap(
+                    control.device_view, device_completions, dir_meta,
+                    vram_slot, ram_slot,
+                    inflight_slot, inflight_is_bypass, inflight_comp, inflight_cookie,
+                    ram_inflight_slot, ram_inflight_comp, ram_inflight_cookie,
+                    admit_score,
+                    vram_owner, vram_last_use, vram_pin_step, vram_slot_comp, vram_slot_cookie,
+                    ram_owner, ram_last_use, ram_slot_comp, ram_slot_cookie,
+                    rids, rw, None, out_ids, out_w,
+                    active_count, active_ids, gather_slots, wait_comp, wait_cookies,
+                    layer, E, s_active, -1, -1,
+                    vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes, num_rates, 1,
+                )
+                mod.tiered_moe_wait_and_bind_p8(
+                    control.device_view, device_completions, dir_meta,
+                    vram_slot, ram_slot,
+                    inflight_slot, inflight_is_bypass, ram_inflight_slot, ram_inflight_comp,
+                    vram_owner, vram_slot_comp, ram_owner, ram_slot_comp,
+                    active_count, active_ids, gather_slots, wait_comp, wait_cookies,
+                    vram_slot_byte_off, expert_rate_all, rate_bytes,
+                    w13_base_up, w2_base, layer, E,
+                )
+            compute_stream.synchronize()
+            for e in eids:
+                idx = layer * E + e
+                nb = rate_bytes_list[per_layer_rates[e]]
+                byte_off = int(w13_base_up[2 * e].item()) * 4
+                got = device_pool[byte_off : byte_off + nb].cpu()
+                assert torch.equal(got, disk_slabs[idx, :nb]), f"data corruption at step={step} L={layer} E={e}"
+
+        worker.wait_idle()
+        runtime_cmds = worker.commands_seen[cmds_after_init:]
+        nvme_cmds = [c for c in runtime_cmds if c[0] in (OPCODE_DISK_TO_DEV, OPCODE_DISK_TO_HOST)]
+        d2h_cmds = [c for c in runtime_cmds if c[0] == OPCODE_DEV_TO_HOST]
+        h2d_cmds = [c for c in runtime_cmds if c[0] == OPCODE_HOST_TO_DEV]
+        assert len(nvme_cmds) == 0, f"expected 0 NVMe commands in disjoint_full mode, got {len(nvme_cmds)}"
+        assert len(h2d_cmds) > 0, "expected RAM->VRAM HOST_TO_DEV transfers"
+        assert len(d2h_cmds) > 0, "expected dynamic same-rate DEV_TO_HOST demotions"
+        assert dir_meta[15].item() == 0, f"expected 0 nvme_misses_stat, got {dir_meta[15].item()}"
+    finally:
+        worker.stop()
+        control.close()

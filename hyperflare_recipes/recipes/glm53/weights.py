@@ -21,7 +21,7 @@ from ignition.preparation.rebuild_manifest import weight_container
 if TYPE_CHECKING:
     import torch
     from b12x.moe.fused_moe import PreparedExperts
-    from hyperflare_recipes.components.tiered_moe_offload import OffloadedLayerScales
+    from hyperflare_recipes.components.tiered_moe_offload import OffloadedLayerScales, OffloadedTrellisLayer
 
     from .trellismx import TrellisMxRelease
 
@@ -33,7 +33,7 @@ TEXT_PREFIX = "model.language_model"
 class MoEWeights:
     router: torch.Tensor
     correction: torch.Tensor
-    experts: PreparedExperts | OffloadedLayerScales
+    experts: PreparedExperts | OffloadedLayerScales | OffloadedTrellisLayer
     shared: MLPWeights
     # A16 experts prepared with A4 capability: prefill may bind quantized activations.
     experts_a4_prefill: bool = False
@@ -162,6 +162,9 @@ class GlmWeightLoader(DirectWeightLoader):
         super().__init__(manifest, device, prefixes=prefixes,
                          progress=progress)
         self.shard = shard
+        from .trellismx import resolve_sidecar_dir
+
+        self.trellismx_sidecar_dir = resolve_sidecar_dir(manifest.snapshot)
         if expert_activation not in ("a4", "a16"):
             raise ValueError("GLM NVFP4-CSF experts execute with A4 or A16 activations")
         # A16 keeps calibrated activation scales so prefill can still bind A4 launches.
@@ -328,19 +331,44 @@ class GlmWeightLoader(DirectWeightLoader):
                 row_ranges=(extent, extent)),
             self._projection(f"{shared_prefix}.down_proj", columns=extent),
         )
-        from ignition.preparation.quantization import expert_format
-
-        csf = (self.trellismx is None
-               and expert_format(self.quantization, prefix + ".experts")[0] == "nvfp4_csf")
         router = self.load_tensor(f"{prefix}.gate.weight")
         correction = self.load_tensor(f"{prefix}.gate.e_score_correction_bias")
-        experts = (
-            tiered_packer.load_or_ingest(
-                layer - 3, lambda: self.load_experts(layer, scale_scratch=scale_scratch), device=self.device,
+        if tiered_packer is not None and 3 <= layer < 45 and self.trellismx_sidecar_dir is not None:
+            from .trellismx import (
+                glm53_inline_csf_options,
+                merge_tp4_sidecars_to_tp1,
+                sidecar_manifest_sha256,
             )
-            if tiered_packer is not None and 3 <= layer < 45
-            else self.load_experts(layer, scale_scratch=scale_scratch)
-        )
+
+            if self.shard.world_size != 1:
+                raise ValueError("GLM-5.3 TrellisMX tiered offload currently requires TP1")
+            csf = False
+            sidecar_dir = self.trellismx_sidecar_dir
+            experts = tiered_packer.ingest_trellismx_layer(
+                layer - 3,
+                sidecar_dir,
+                global_intermediate_size=2048,
+                swiglu_limit=10.0,
+                device=self.device,
+                manifest_sha256=sidecar_manifest_sha256(sidecar_dir),
+                options=glm53_inline_csf_options(),
+                layer_loader=lambda *, _layer=layer, _dir=sidecar_dir: merge_tp4_sidecars_to_tp1(
+                    _dir, layer=_layer, verify_input_sha256=True,
+                ),
+                sidecar_layer=layer,
+            )
+        else:
+            from ignition.preparation.quantization import expert_format
+
+            csf = (self.trellismx is None
+                   and expert_format(self.quantization, prefix + ".experts")[0] == "nvfp4_csf")
+            experts = (
+                tiered_packer.load_or_ingest(
+                    layer - 3, lambda: self.load_experts(layer, scale_scratch=scale_scratch), device=self.device,
+                )
+                if tiered_packer is not None and 3 <= layer < 45
+                else self.load_experts(layer, scale_scratch=scale_scratch)
+            )
         return MoEWeights(
             router,
             correction,
@@ -391,7 +419,7 @@ class GlmWeightLoader(DirectWeightLoader):
 
     def needs_expert_scale_scratch(self, num_layers, *, mtp=False):
         """Return True only when at least one routed MoE or MTP layer uses NVFP4 CSF experts."""
-        if self.trellismx is not None:
+        if self.trellismx is not None or self.trellismx_sidecar_dir is not None:
             return False
         from ignition.preparation.quantization import expert_format
 

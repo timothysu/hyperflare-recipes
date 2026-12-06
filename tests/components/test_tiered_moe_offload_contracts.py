@@ -749,6 +749,7 @@ def test_recipe_prepare_resolves_default_learned_predictor_before_rank_launch(tm
         minimum_pages: int = 0
         expert_activation: str = "a16"
         expand_expert_scales: bool = False
+        online_mxfp8: bool = False
         chat_template: object = None
         draft_snapshot: object = None
         geometry: object = None

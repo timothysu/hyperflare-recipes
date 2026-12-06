@@ -183,7 +183,7 @@ def trellismx_assets_root(root: str | Path) -> Path:
     """
     resolved = Path(root).expanduser()
     if not HAS_CHECKPOINT_OVERLAY:
-        if (resolved / MANIFEST_NAME).is_file():
+        if (resolved / MANIFEST_NAME).is_file() and not (resolved / "model.safetensors.index.json").is_file():
             _require_checkpoint_overlay()
         return resolved
     if read_overlay_manifest(resolved, TRELLISMX_PER_EXPERT_OVERLAY) is not None:

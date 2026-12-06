@@ -41,6 +41,8 @@ def processor_config_path(assets_root, *, release=None) -> Path:
     canonical Glm5NextProcessor asset bundled with this recipe.
     """
     local = Path(assets_root) / "processor_config.json"
-    if local.is_file() or release is None or not getattr(release, "per_expert", False):
+    if local.is_file():
         return local
-    return ASSETS / "processor_config.json"
+    if (ASSETS / "processor_config.json").is_file():
+        return ASSETS / "processor_config.json"
+    return local

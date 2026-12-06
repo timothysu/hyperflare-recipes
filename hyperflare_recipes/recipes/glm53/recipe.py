@@ -134,8 +134,31 @@ class Glm53Parameters(RecipeParameters):
             sizes = tuple(size for size in sizes if size in self.row_shard_prefill_world_sizes)
         return sizes
 
+    def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
+        if not self.tiered_moe_offload.enabled:
+            return super().adjust_weights_bytes(weights_bytes, context)
+        alias = getattr(context, "alias", None)
+        if alias in ("glm-5.3-flash-trellismx-2375-qec", "glm-5.3-flash-trellismx-2.375bpw"):
+            # 42 x 288 variable-rate TrellisMX P8 routed expert bitstreams total 84.16 GiB (90,370,473,984 B).
+            world = getattr(context, "world_size", None)
+            return max(0, weights_bytes - 90_370_473_984 // (1 if world is None else max(1, world)))
+        return super().adjust_weights_bytes(weights_bytes, context)
+
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
+        if getattr(context, "alias", None) == "glm-5.3-flash-trellismx-2.375bpw":
+            if context.world_size is not None and context.world_size != 1:
+                raise UsageError(
+                    "glm-5.3-flash-trellismx-2.375bpw currently supports TP1 with --tiered-moe-offload"
+                )
+            if not self.tiered_moe_offload.enabled:
+                raise UsageError(
+                    "glm-5.3-flash-trellismx-2.375bpw requires --tiered-moe-offload on TP1"
+                )
+            if self.speculation is not None and self.speculation.method != "dflash2":
+                raise UsageError(
+                    "glm-5.3-flash-trellismx-2.375bpw does not include Layer-45 MTP routed experts; pass --no-mtp or --speculative-method dflash2"
+                )
         if self.row_shard_attention and not self.row_shard_prefill:
             raise UsageError("--row-shard-attention requires --row-shard-prefill")
         if self.row_shard_prefill:
@@ -239,8 +262,8 @@ _TRELLISMX_PER_EXPERT_CHECKPOINT = (
         device_bytes=_TRELLISMX_V2_CARRIER_BYTES + _TRELLISMX_V2_SIDECAR_BYTES,
         expansion_bytes=17_826_328_030,
         draft_bytes=0,
-        ranks={2: _RANKS[2], 4: _RANKS[4]},
-        plain_ranks={2: _PLAIN_RANKS[2], 4: _PLAIN_RANKS[4]},
+        ranks={1: _RANKS[1], 2: _RANKS[2], 4: _RANKS[4]},
+        plain_ranks={1: _PLAIN_RANKS[1], 2: _PLAIN_RANKS[2], 4: _PLAIN_RANKS[4]},
         overlay=TRELLISMX_PER_EXPERT_OVERLAY,
     )
     if HAS_CHECKPOINT_OVERLAY
@@ -258,7 +281,8 @@ def inspect_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint |
     if manifest is None:
         return None
     validate_per_expert_trellismx_manifest(manifest)
-    if Path(replacement.repository).is_absolute() and not trellismx_files_present(metadata):
+    has_premerged_tp1 = (metadata / "sidecars" / "tp1-scales-layer-003.safetensors").is_file()
+    if Path(replacement.repository).is_absolute() and not (trellismx_files_present(metadata) or has_premerged_tp1):
         raise UsageError(
             f"{metadata} lacks the complete 168-file per-expert TrellisMX sidecar set matching manifest total_sidecar_bytes"
         )

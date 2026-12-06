@@ -367,9 +367,14 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
     with phase(progress, "Inspect checkpoint"):
         # A TrellisMX release is a routed-expert overlay: the checkpoint argument is the
         # release root, whose carrier holds every tensor the sidecars do not replace.
-        from .trellismx import is_trellismx_overlay
+        from .trellismx import is_trellismx_overlay, resolve_sidecar_dir, sidecar_manifest_sha256
 
-        release = is_trellismx_overlay(snapshot)
+        tiered_sidecar_dir = (
+            resolve_sidecar_dir(snapshot)
+            if config.tiered_moe_offload.enabled and shard.world_size == 1
+            else None
+        )
+        release = None if tiered_sidecar_dir is not None else is_trellismx_overlay(snapshot)
         assets_root = snapshot if release is None else release.carrier_root
         manifest = inspect_indexed_checkpoint(assets_root)
     from hyperflare_recipes.components.model import validate_max_position_embeddings
@@ -381,6 +386,11 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
     agree_on_release(release, group)
     has_mtp = config.mtp and config.speculative_method == "mtp"
     has_dflash = config.mtp and config.speculative_method == "dflash2"
+    if tiered_sidecar_dir is not None and has_mtp:
+        raise ValueError(
+            "GLM-5.3 TrellisMX per-expert sidecars omit Layer-45 MTP experts; "
+            "prepare with --no-mtp or --speculative-method dflash2"
+        )
     if release is not None:
         if has_mtp:
             require_trellismx_mtp_support(release.mtp_layer is not None, f"TrellisMX release {release.root}")
@@ -409,7 +419,7 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
         num_layers=42, num_experts=288, hidden_size=4096,
         intermediate_size=2048 // shard.world_size, top_k=8,
         kernel_cache=config.kernel_cache,
-        s_active_decode=64, s_active_prefill=64,
+        s_active_decode=96, s_active_prefill=96,
         is_sigmoid_router=True, k_dma=1, k_nvme=4,
     )
     weights = ModelWeights.load(manifest, device, shard=shard, progress=progress, mtp=has_mtp,
@@ -585,6 +595,8 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
         if release is not None:
             # The routed experts' bytes live in the release's sidecars, not in the carrier's shards.
             identity_document["trellismx_manifest_sha256"] = release.manifest_sha256
+        elif tiered_sidecar_dir is not None:
+            identity_document["trellismx_manifest_sha256"] = sidecar_manifest_sha256(tiered_sidecar_dir)
         if config.online_mxfp8:
             identity_document["online_mxfp8"] = True
         if config.mtp:

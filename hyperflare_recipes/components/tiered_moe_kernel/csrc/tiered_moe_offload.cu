@@ -357,6 +357,7 @@ __device__ __forceinline__ uint64_t vram_evict_score(
     return lu + bonus;
 }
 constexpr int MAX_RATES = 4;
+constexpr int64_t VARRATE_FLAG_DISJOINT_FULL = 1;
 
 __device__ __forceinline__ int64_t& m_vram_base(int64_t* m, int l) { return m[META_HEADER + 4 * l + 0]; }
 __device__ __forceinline__ int64_t& m_vram_cap(int64_t* m, int l)  { return m[META_HEADER + 4 * l + 1]; }
@@ -375,6 +376,12 @@ __device__ __forceinline__ int64_t& m_r_ram_base(int64_t* m, int L, int R, int l
 }
 __device__ __forceinline__ int64_t& m_r_ram_cap(int64_t* m, int L, int R, int l, int r) {
     return m[META_HEADER + 4 * L + 4 * (l * R + r) + 3];
+}
+__device__ __forceinline__ int64_t& m_varrate_flags(int64_t* m, int L, int R) {
+    return m[META_HEADER + 4 * L + 4 * L * R];
+}
+__device__ __forceinline__ bool is_varrate_disjoint_full(const int64_t* m, int L, int R) {
+    return (m[META_HEADER + 4 * L + 4 * L * R] & VARRATE_FLAG_DISJOINT_FULL) != 0;
 }
 __device__ __forceinline__ uint64_t slot_byte_off(int32_t s, int64_t slab_bytes, const int64_t* slot_offs) {
     return (slot_offs != nullptr)
@@ -901,6 +908,9 @@ __global__ void tiered_moe_init_varrate_kernel(
     int64_t bypass_cap = 0;
     if (!full_resident) {
         bypass_cap = max(static_cast<int64_t>(min_bypass), min_step_slots);
+        if (dev_pool_bytes >= (32ULL << 30)) {
+            bypass_cap = max(bypass_cap, static_cast<int64_t>(96));
+        }
         int64_t quarter_max = static_cast<int64_t>(dev_pool_bytes / (4ULL * static_cast<uint64_t>(max_slab)));
         if (bypass_cap > quarter_max) bypass_cap = max(min_step_slots, quarter_max);
         int64_t max_possible = static_cast<int64_t>(dev_pool_bytes / static_cast<uint64_t>(max_slab));
@@ -1001,36 +1011,23 @@ __global__ void tiered_moe_init_varrate_kernel(
         }
     }
 
-    // Assign contiguous VRAM slot IDs and exact 4 KiB-aligned byte offsets
-    int64_t v_slot_cur = 0;
-    uint64_t v_byte_cur = 0;
-    for (int l = 0; l < L; ++l) {
-        m_vram_base(dir_meta, l) = v_slot_cur;
-        int64_t l_tot = 0;
-        for (int r = 0; r < num_rates; ++r) {
-            int64_t cap = m_r_vram_cap(dir_meta, L, num_rates, l, r);
-            m_r_vram_base(dir_meta, L, num_rates, l, r) = v_slot_cur;
-            uint64_t sz = static_cast<uint64_t>(rate_bytes[r]);
-            for (int64_t k = 0; k < cap; ++k) {
-                vram_slot_byte_off[v_slot_cur + k] = static_cast<int64_t>(v_byte_cur);
-                v_byte_cur += sz;
-            }
-            v_slot_cur += cap;
-            l_tot += cap;
-        }
-        m_vram_cap(dir_meta, l) = l_tot;
-    }
-    const int64_t bypass_base = v_slot_cur;
-    for (int64_t b = 0; b < bypass_cap; ++b) {
-        vram_slot_byte_off[bypass_base + b] = static_cast<int64_t>(v_byte_cur);
-        v_byte_cur += static_cast<uint64_t>(max_slab);
-    }
-    const int64_t total_vram = bypass_base + bypass_cap;
-
     // 2. Partition HOST_POOL (RAM) into exact per-(layer, rate) sub-pools
     int64_t total_ram_slots = 0;
     uint64_t ram_used_bytes = 0;
-    const bool ram_inclusive = (!full_resident && host_pool_bytes >= vram_used_bytes && host_pool_bytes > 0);
+    const uint64_t rem_bytes_for_disjoint = (total_model_bytes > vram_used_bytes) ? (total_model_bytes - vram_used_bytes) : 0ULL;
+    const int64_t rem_experts_for_disjoint = total_exp - total_persist_vram_slots;
+    // Exclusive disjoint_full tiering: when HOST_POOL cannot hold the full model alone, but
+    // DEVICE_POOL + HOST_POOL together hold 100% of experts exclusively, place every non-VRAM
+    // expert in HOST_POOL and reserve 1 clean VRAM slot + 1 spare RAM slot per split (layer, rate)
+    // bucket for lossless full-duplex DEV_TO_HOST swaps with zero steady-state NVMe reads.
+    const bool disjoint_full = (
+        !full_resident
+        && host_pool_bytes > 0
+        && host_pool_bytes < total_model_bytes
+        && host_pool_bytes >= rem_bytes_for_disjoint
+        && rem_experts_for_disjoint <= max_ram_slots
+    );
+    const bool ram_inclusive = (!full_resident && !disjoint_full && host_pool_bytes >= vram_used_bytes && host_pool_bytes > 0);
     if (!full_resident && host_pool_bytes > 0) {
         if (host_pool_bytes >= total_model_bytes && total_exp <= max_ram_slots) {
             // 100% RAM-resident backing tier: zero NVMe misses ever!
@@ -1042,6 +1039,61 @@ __global__ void tiered_moe_init_varrate_kernel(
                     m_r_ram_cap(dir_meta, L, num_rates, l, r) += 1;
                     total_ram_slots += 1;
                     ram_used_bytes += static_cast<uint64_t>(rate_bytes[r]);
+                }
+            }
+        } else if (disjoint_full) {
+            // Place 100% of non-VRAM experts into HOST_POOL exclusively.
+            for (int l = 0; l < L; ++l) {
+                for (int e = 0; e < E; ++e) {
+                    int idx = l * E + e;
+                    if ((admit_score[idx] & 2) != 0) continue;
+                    int r = expert_rate_all[idx];
+                    admit_score[idx] |= 1;
+                    m_r_ram_cap(dir_meta, L, num_rates, l, r) += 1;
+                    total_ram_slots += 1;
+                    ram_used_bytes += static_cast<uint64_t>(rate_bytes[r]);
+                }
+            }
+            // Reserve 1 clean FREE VRAM slot + 1 spare FREE RAM slot for every split (layer, rate)
+            // bucket so dynamic same-rate swaps can demote LRU VRAM victims via DEV_TO_HOST
+            // without ever overwriting an occupied RAM-only expert.
+            for (int l = 0; l < L; ++l) {
+                for (int r = 0; r < num_rates; ++r) {
+                    int64_t vcap_lr = m_r_vram_cap(dir_meta, L, num_rates, l, r);
+                    int64_t rcap_lr = m_r_ram_cap(dir_meta, L, num_rates, l, r);
+                    if (vcap_lr <= 0 || rcap_lr <= 0) continue;
+                    uint64_t sz = static_cast<uint64_t>(rate_bytes[r]);
+                    if (vram_used_bytes + sz <= persist_vram_bytes
+                        && total_persist_vram_slots < persist_slot_limit
+                        && ram_used_bytes + sz <= host_pool_bytes
+                        && total_ram_slots < max_ram_slots) {
+                        m_r_vram_cap(dir_meta, L, num_rates, l, r) += 1;
+                        total_persist_vram_slots += 1;
+                        vram_used_bytes += sz;
+                        m_r_ram_cap(dir_meta, L, num_rates, l, r) += 1;
+                        total_ram_slots += 1;
+                        ram_used_bytes += sz;
+                    } else if (vcap_lr >= 2
+                        && ram_used_bytes + 2 * sz <= host_pool_bytes
+                        && total_ram_slots + 2 <= max_ram_slots) {
+                        int demote_idx = -1;
+                        for (int i = E - 1; i >= 0; --i) {
+                            int e = priority_order[l * E + i];
+                            int idx = l * E + e;
+                            if ((admit_score[idx] & 2) != 0 && expert_rate_all[idx] == r) {
+                                demote_idx = idx;
+                                break;
+                            }
+                        }
+                        if (demote_idx >= 0) {
+                            // Demote lowest-priority VRAM expert of this bucket to RAM so its
+                            // existing VRAM slot becomes the 1 clean FREE VRAM swap slot.
+                            admit_score[demote_idx] = (admit_score[demote_idx] & ~2) | 1;
+                            m_r_ram_cap(dir_meta, L, num_rates, l, r) += 2;
+                            total_ram_slots += 2;
+                            ram_used_bytes += 2 * sz;
+                        }
+                    }
                 }
             }
         } else if (ram_inclusive) {
@@ -1137,6 +1189,32 @@ __global__ void tiered_moe_init_varrate_kernel(
         }
     }
 
+    // Assign contiguous VRAM and RAM slot IDs and exact 4 KiB-aligned byte offsets
+    int64_t v_slot_cur = 0;
+    uint64_t v_byte_cur = 0;
+    for (int l = 0; l < L; ++l) {
+        m_vram_base(dir_meta, l) = v_slot_cur;
+        int64_t l_tot = 0;
+        for (int r = 0; r < num_rates; ++r) {
+            int64_t cap = m_r_vram_cap(dir_meta, L, num_rates, l, r);
+            m_r_vram_base(dir_meta, L, num_rates, l, r) = v_slot_cur;
+            uint64_t sz = static_cast<uint64_t>(rate_bytes[r]);
+            for (int64_t k = 0; k < cap; ++k) {
+                vram_slot_byte_off[v_slot_cur + k] = static_cast<int64_t>(v_byte_cur);
+                v_byte_cur += sz;
+            }
+            v_slot_cur += cap;
+            l_tot += cap;
+        }
+        m_vram_cap(dir_meta, l) = l_tot;
+    }
+    const int64_t bypass_base = v_slot_cur;
+    for (int64_t b = 0; b < bypass_cap; ++b) {
+        vram_slot_byte_off[bypass_base + b] = static_cast<int64_t>(v_byte_cur);
+        v_byte_cur += static_cast<uint64_t>(max_slab);
+    }
+    const int64_t total_vram = bypass_base + bypass_cap;
+
     int64_t r_slot_cur = 0;
     uint64_t r_byte_cur = 0;
     for (int l = 0; l < L; ++l) {
@@ -1172,6 +1250,7 @@ __global__ void tiered_moe_init_varrate_kernel(
     dir_meta[13] = 0;
     dir_meta[14] = 0;
     dir_meta[15] = 0;
+    m_varrate_flags(dir_meta, L, num_rates) = disjoint_full ? VARRATE_FLAG_DISJOINT_FULL : 0;
 
     for (int64_t s = 0; s < total_vram; ++s) {
         vram_owner[s] = -1;
@@ -1717,13 +1796,12 @@ __global__ void tiered_moe_demand_and_remap_kernel(
     const uint64_t comp_slots = s_comp_slots;
     const bool is_varrate_pool = (vram_slot_byte_off != nullptr);
     const bool var_rate = (num_rates > 1 && expert_rate_all != nullptr && rate_bytes != nullptr && is_varrate_pool);
+    const bool disjoint_full = var_rate && is_varrate_disjoint_full(dir_meta, L_meta, num_rates);
 
     for (int m = 0; m < M; ++m) {
         const int u = s_miss_u[m];
         const int e = s_active_e[u];
         const int idx = layer * E + e;
-        const bool exclusive_ram = (!is_varrate_pool && rcap > 0 && rcap < vcap);
-        const bool use_excl_d2h = (exclusive_ram && vcap >= 8 && tile_start < 0);
         const int erate = var_rate ? expert_rate_all[idx] : 0;
         const int64_t vr_base = var_rate ? m_r_vram_base(dir_meta, L_meta, num_rates, layer, erate) : vbase;
         const int vr_cap = var_rate ? static_cast<int>(min(m_r_vram_cap(dir_meta, L_meta, num_rates, layer, erate), static_cast<int64_t>(SMEM_CAP))) : vcap;
@@ -1731,6 +1809,8 @@ __global__ void tiered_moe_demand_and_remap_kernel(
         const int64_t rr_base = var_rate ? m_r_ram_base(dir_meta, L_meta, num_rates, layer, erate) : rbase;
         const int rr_cap = var_rate ? static_cast<int>(min(m_r_ram_cap(dir_meta, L_meta, num_rates, layer, erate), static_cast<int64_t>(SMEM_CAP))) : rcap;
         const int rr_off = static_cast<int>(rr_base - rbase);
+        const bool exclusive_ram = disjoint_full || (!is_varrate_pool && rcap > 0 && rcap < vcap);
+        const bool use_excl_d2h = exclusive_ram && (disjoint_full ? (vr_cap >= 2 && rr_cap > 0) : (vcap >= 8)) && tile_start < 0;
 
         if (tid == 0) {
             // If a RAM warm or DEV_TO_HOST demotion is already in flight for this expert,
@@ -1783,6 +1863,7 @@ __global__ void tiered_moe_demand_and_remap_kernel(
                 // NVMe misses (`rslot_cur < 0`) route through bypass VRAM and populate Host RAM
                 // without evicting persistent VRAM or issuing DEV_TO_HOST.
                 if (rslot_cur >= 0 && best_vi >= 0 && best_vv == 0ULL && vic_vi >= 0 && best_ri >= 0
+                    && (!disjoint_full || best_rv == 0ULL)
                     && vram_owner[vr_base + vic_vi] >= 0) {
                     dst_vram = static_cast<int32_t>(vr_base + best_vi);
                     s_vscore[vr_off + best_vi] = UINT64_MAX;
@@ -1790,7 +1871,7 @@ __global__ void tiered_moe_demand_and_remap_kernel(
                     admit_score[idx] = ADMIT_THRESHOLD;
                     do_excl_d2h_demote = true;
                 }
-            } else {
+            } else if (!disjoint_full) {
                 const bool want_promote = (vr_cap > 0) && (tile_start < 0) && (
                     (bypass_cap == 0) || (admit_score[idx] >= ADMIT_THRESHOLD)
                 );
@@ -1855,7 +1936,7 @@ __global__ void tiered_moe_demand_and_remap_kernel(
                     }
                 }
             }
-            if (dst_vram < 0 && best_vi >= 0) {
+            if (dst_vram < 0 && !disjoint_full && best_vi >= 0) {
                 dst_vram = static_cast<int32_t>(vr_base + best_vi);
                 s_vscore[vr_off + best_vi] = UINT64_MAX;
                 int32_t old_e = vram_owner[dst_vram];
@@ -1869,7 +1950,7 @@ __global__ void tiered_moe_demand_and_remap_kernel(
                 admit_score[idx] = ADMIT_THRESHOLD;
                 is_bypass = false;
             }
-            if (dst_vram < 0 && vr_cap > 0) {
+            if (dst_vram < 0 && !disjoint_full && vr_cap > 0) {
                 // Last resort (only if bypass_cap == 0 and every persistent slot was future-pinned by prefetch)
                 for (int i = 0; i < vr_cap; ++i) {
                     int32_t s = static_cast<int32_t>(vr_base + i);
@@ -1983,12 +2064,12 @@ __global__ void tiered_moe_demand_and_remap_kernel(
             // Full-duplex DEV_TO_HOST demotion of the LRU VRAM victim into Host RAM, replenishing
             // the clean free VRAM ring with zero data hazard against the concurrent H2D transfer.
             if (do_excl_d2h_demote && !is_bypass) {
-                int32_t vic_vram = static_cast<int32_t>(vbase + vic_vi);
-                int32_t dst_ram = static_cast<int32_t>(rbase + best_ri);
+                int32_t vic_vram = static_cast<int32_t>(vr_base + vic_vi);
+                int32_t dst_ram = static_cast<int32_t>(rr_base + best_ri);
                 int32_t old_e = vram_owner[vic_vram];
                 if (old_e >= 0) {
-                    s_vscore[vic_vi] = UINT64_MAX;
-                    s_rscore[best_ri] = UINT64_MAX;
+                    s_vscore[vr_off + vic_vi] = UINT64_MAX;
+                    s_rscore[rr_off + best_ri] = UINT64_MAX;
                     uint64_t d2h_cookie = static_cast<uint64_t>(++dir_meta[9]);
                     uint32_t d2h_cslot = static_cast<uint32_t>(dir_meta[11]++ % static_cast<int64_t>(comp_slots));
 
@@ -2020,9 +2101,9 @@ __global__ void tiered_moe_demand_and_remap_kernel(
                     d2h_cmd.priority = PRIO_WARM;
                     d2h_cmd.extent_id = static_cast<uint32_t>(old_idx);
                     d2h_cmd.completion_slot = d2h_cslot;
-                    d2h_cmd.host_offset = static_cast<uint64_t>(dst_ram) * static_cast<uint64_t>(slab_bytes);
-                    d2h_cmd.device_offset = static_cast<uint64_t>(vic_vram) * static_cast<uint64_t>(slab_bytes);
-                    d2h_cmd.nbytes = static_cast<uint64_t>(slab_bytes);
+                    d2h_cmd.host_offset = slot_byte_off(dst_ram, slab_bytes, ram_slot_byte_off);
+                    d2h_cmd.device_offset = slot_byte_off(vic_vram, slab_bytes, vram_slot_byte_off);
+                    d2h_cmd.nbytes = expert_extent_bytes(old_idx, slab_bytes, expert_rate_all, rate_bytes);
                     d2h_cmd.epoch = epoch;
                     d2h_cmd.signal_value = d2h_cookie;
                     stage_cmd(hdr, ring_cap, s_tail, s_cached_head, d2h_cmd, true);
@@ -4743,15 +4824,19 @@ __global__ void issue_prefetch_kernel(
 
     const bool has_ram_tier = (s_rcap > 0);
     const bool is_varrate_pool = (vram_slot_byte_off != nullptr);
-    // When the target layer is 100% RAM-resident (s_rcap >= E), repurpose the otherwise-idle
-    // 2nd horizon head (is_nvme_warm != 0) as a high-precision far-ahead RAM->VRAM DMA prefetcher!
-    const bool ram_far_dma = (is_nvme_warm != 0) && has_ram_tier && (s_rcap >= E);
+    const bool disjoint_full = is_varrate_pool && (num_rates > 1)
+        && is_varrate_disjoint_full(dir_meta, static_cast<int>(s_L), num_rates);
+    // When the target layer is 100% RAM-resident (s_rcap >= E) or disjoint_full (VRAM+RAM hold 100%),
+    // repurpose the otherwise-idle 2nd horizon head (is_nvme_warm != 0) as a RAM->VRAM DMA prefetcher!
+    const bool ram_far_dma = (is_nvme_warm != 0) && has_ram_tier && (s_rcap >= E || disjoint_full);
     const bool do_nvme_to_ram = (is_nvme_warm != 0) && !ram_far_dma;
     const bool exclusive_ram = (!is_varrate_pool && has_ram_tier && s_rcap < s_vcap);
     const int64_t bypass_base = dir_meta[5];
     const int64_t bypass_cap = dir_meta[6];
-    const bool use_bypass_prefetch = (!is_varrate_pool) && (!do_nvme_to_ram) && (!ram_far_dma)
-        && (bypass_cap >= 64) && (exclusive_ram || !has_ram_tier);
+    const bool use_bypass_prefetch = (
+        (!is_varrate_pool) && (!do_nvme_to_ram) && (!ram_far_dma)
+        && (bypass_cap >= 64) && (exclusive_ram || !has_ram_tier)
+    ) || (disjoint_full && !do_nvme_to_ram && bypass_cap > 0);
     const int nvme_cap = (E >= 512) ? min(max_bg_inflight, 36) : min(max_bg_inflight, 8);
     // Strict background pacing: preserve io_uring headroom for DEMAND misses.
     if (do_nvme_to_ram) {
@@ -5119,7 +5204,7 @@ __global__ void issue_prefetch_kernel(
     const uint64_t ring_cap = s_ring_cap;
     const uint64_t comp_slots = s_comp_slots;
 
-    const bool excl_d2h_mode = exclusive_ram && (s_vcap >= 8) && (bypass_cap >= 64);
+    const bool excl_d2h_mode = (exclusive_ram || disjoint_full) && (s_vcap >= 8) && (bypass_cap >= 64);
     const float promo_thr = (use_calibrated != 0) ? 0.48f : 1.40f;
     const float direct_nv_thr = (use_calibrated != 0) ? 0.72f : 2.10f;
 
@@ -5186,33 +5271,46 @@ __global__ void issue_prefetch_kernel(
             __syncthreads();
         }
 
+        const int L_meta_p = static_cast<int>(s_L);
+        const bool var_rate_p = (num_rates > 1 && expert_rate_all != nullptr && rate_bytes != nullptr && is_varrate_pool);
+
         for (int p = 0; p < top_cnt; ++p) {
             if (s_stop) break;
             const int best_e = s_top_ids[p];
             const int idx = target_layer * E + best_e;
             const int32_t rslot_p = ram_slot[idx];
-            const bool want_promo = excl_d2h_mode && (rslot_p >= 0) && (s_top_prob[p] >= promo_thr);
+            const int erate_p = var_rate_p ? expert_rate_all[idx] : 0;
+            const int64_t vr_base_p = var_rate_p ? m_r_vram_base(dir_meta, L_meta_p, num_rates, target_layer, erate_p) : s_vbase;
+            const int vr_cap_p = var_rate_p ? static_cast<int>(min(m_r_vram_cap(dir_meta, L_meta_p, num_rates, target_layer, erate_p), static_cast<int64_t>(SMEM_CAP))) : vcap_i;
+            const int vr_off_p = static_cast<int>(vr_base_p - s_vbase);
+            const int64_t rr_base_p = var_rate_p ? m_r_ram_base(dir_meta, L_meta_p, num_rates, target_layer, erate_p) : s_rbase;
+            const int rr_cap_p = var_rate_p ? static_cast<int>(min(m_r_ram_cap(dir_meta, L_meta_p, num_rates, target_layer, erate_p), static_cast<int64_t>(SMEM_CAP))) : rcap_i;
+            const int rr_off_p = static_cast<int>(rr_base_p - s_rbase);
+            const bool bucket_can_d2h = (!disjoint_full) || (vr_cap_p >= 2 && rr_cap_p > 0);
+            const bool want_promo = excl_d2h_mode && bucket_can_d2h && (rslot_p >= 0) && (s_top_prob[p] >= promo_thr);
             int32_t free_vi = -1, vic_vi = -1, cold_ri = -1;
             uint64_t free_vv = UINT64_MAX, vic_vv = UINT64_MAX, cold_rv = UINT64_MAX;
             if (excl_d2h_mode) {
-                if (want_promo) {
-                    smem_pick_min_u64(s_slot_scores, vcap_i, tid, s_red_u64, s_red_u64_i, free_vi, free_vv);
+                if (want_promo && vr_cap_p > 0) {
+                    smem_pick_min_u64(s_slot_scores + vr_off_p, vr_cap_p, tid, s_red_u64, s_red_u64_i, free_vi, free_vv);
                     if (free_vi >= 0 && free_vv == 0ULL) {
-                        smem_pick_min_ge1_u64(s_slot_scores, vcap_i, tid, s_red_u64, s_red_u64_i, vic_vi, vic_vv);
+                        smem_pick_min_ge1_u64(s_slot_scores + vr_off_p, vr_cap_p, tid, s_red_u64, s_red_u64_i, vic_vi, vic_vv);
                     }
                 }
-                if ((want_promo && free_vi >= 0 && free_vv == 0ULL) || rslot_p < 0) {
-                    smem_pick_min_u64(s_rslot_scores, rcap_i, tid, s_red_u64, s_red_u64_i, cold_ri, cold_rv);
+                if (rr_cap_p > 0 && ((want_promo && free_vi >= 0 && free_vv == 0ULL) || (!disjoint_full && rslot_p < 0))) {
+                    smem_pick_min_u64(s_rslot_scores + rr_off_p, rr_cap_p, tid, s_red_u64, s_red_u64_i, cold_ri, cold_rv);
                 }
             }
 
             if (tid == 0) {
                 const bool do_direct = want_promo && (free_vi >= 0) && (free_vv == 0ULL)
-                    && (vic_vi >= 0) && (cold_ri >= 0) && (vram_owner[s_vbase + vic_vi] >= 0)
+                    && (vic_vi >= 0) && (cold_ri >= 0)
+                    && (!disjoint_full || cold_rv == 0ULL)
+                    && (vram_owner[vr_base_p + vic_vi] >= 0)
                     && ring_ensure_space(hdr, ring_cap, s_tail, s_cached_head, 2, false);
                 if (do_direct) {
-                    int32_t dst = static_cast<int32_t>(s_vbase + free_vi);
-                    s_slot_scores[free_vi] = UINT64_MAX;
+                    int32_t dst = static_cast<int32_t>(vr_base_p + free_vi);
+                    s_slot_scores[vr_off_p + free_vi] = UINT64_MAX;
                     uint64_t cookie = static_cast<uint64_t>(++dir_meta[9]);
                     uint32_t cslot = static_cast<uint32_t>(dir_meta[11]++ % static_cast<int64_t>(comp_slots));
 
@@ -5220,13 +5318,13 @@ __global__ void issue_prefetch_kernel(
                     cmd.priority = PRIO_PREFETCH;
                     cmd.extent_id = static_cast<uint32_t>(idx);
                     cmd.completion_slot = cslot;
-                    cmd.device_offset = static_cast<uint64_t>(dst) * static_cast<uint64_t>(slab_bytes);
-                    cmd.nbytes = static_cast<uint64_t>(slab_bytes);
+                    cmd.device_offset = slot_byte_off(dst, slab_bytes, vram_slot_byte_off);
+                    cmd.nbytes = expert_extent_bytes(idx, slab_bytes, expert_rate_all, rate_bytes);
                     cmd.epoch = epoch;
                     cmd.signal_value = cookie;
                     if (rslot_p >= 0) {
                         cmd.opcode = OPCODE_HOST_TO_DEV;
-                        cmd.host_offset = static_cast<uint64_t>(rslot_p) * static_cast<uint64_t>(slab_bytes);
+                        cmd.host_offset = slot_byte_off(rslot_p, slab_bytes, ram_slot_byte_off);
                         ram_slot[idx] = -1;
                         ram_owner[rslot_p] = -1;
                         ram_last_use[rslot_p] = 0;
@@ -5250,12 +5348,12 @@ __global__ void issue_prefetch_kernel(
                     inflight_cookie[idx] = cookie;
 
                     if (vic_vi >= 0 && cold_ri >= 0) {
-                        int32_t vic_vram = static_cast<int32_t>(s_vbase + vic_vi);
-                        int32_t dst_ram = static_cast<int32_t>(s_rbase + cold_ri);
+                        int32_t vic_vram = static_cast<int32_t>(vr_base_p + vic_vi);
+                        int32_t dst_ram = static_cast<int32_t>(rr_base_p + cold_ri);
                         int32_t old_e = vram_owner[vic_vram];
                         if (old_e >= 0) {
-                            s_slot_scores[vic_vi] = UINT64_MAX;
-                            s_rslot_scores[cold_ri] = UINT64_MAX;
+                            s_slot_scores[vr_off_p + vic_vi] = UINT64_MAX;
+                            s_rslot_scores[rr_off_p + cold_ri] = UINT64_MAX;
                             uint64_t d2h_cookie = static_cast<uint64_t>(++dir_meta[9]);
                             uint32_t d2h_cslot = static_cast<uint32_t>(dir_meta[11]++ % static_cast<int64_t>(comp_slots));
 
@@ -5287,9 +5385,9 @@ __global__ void issue_prefetch_kernel(
                             d2h_cmd.priority = PRIO_WARM;
                             d2h_cmd.extent_id = static_cast<uint32_t>(old_idx);
                             d2h_cmd.completion_slot = d2h_cslot;
-                            d2h_cmd.host_offset = static_cast<uint64_t>(dst_ram) * static_cast<uint64_t>(slab_bytes);
-                            d2h_cmd.device_offset = static_cast<uint64_t>(vic_vram) * static_cast<uint64_t>(slab_bytes);
-                            d2h_cmd.nbytes = static_cast<uint64_t>(slab_bytes);
+                            d2h_cmd.host_offset = slot_byte_off(dst_ram, slab_bytes, ram_slot_byte_off);
+                            d2h_cmd.device_offset = slot_byte_off(vic_vram, slab_bytes, vram_slot_byte_off);
+                            d2h_cmd.nbytes = expert_extent_bytes(old_idx, slab_bytes, expert_rate_all, rate_bytes);
                             d2h_cmd.epoch = epoch;
                             d2h_cmd.signal_value = d2h_cookie;
                             stage_cmd(hdr, ring_cap, s_tail, s_cached_head, d2h_cmd, false);
@@ -5318,20 +5416,20 @@ __global__ void issue_prefetch_kernel(
                         cmd.priority = PRIO_PREFETCH;
                         cmd.extent_id = static_cast<uint32_t>(idx);
                         cmd.completion_slot = cslot;
-                        cmd.device_offset = static_cast<uint64_t>(dst) * static_cast<uint64_t>(slab_bytes);
-                        cmd.nbytes = static_cast<uint64_t>(slab_bytes);
+                        cmd.device_offset = slot_byte_off(dst, slab_bytes, vram_slot_byte_off);
+                        cmd.nbytes = expert_extent_bytes(idx, slab_bytes, expert_rate_all, rate_bytes);
                         cmd.epoch = epoch;
                         cmd.signal_value = cookie;
 
                         int32_t new_rslot = -1;
                         if (rslot_p >= 0) {
                             cmd.opcode = OPCODE_HOST_TO_DEV;
-                            cmd.host_offset = static_cast<uint64_t>(rslot_p) * static_cast<uint64_t>(slab_bytes);
+                            cmd.host_offset = slot_byte_off(rslot_p, slab_bytes, ram_slot_byte_off);
                         } else {
                             cmd.opcode = OPCODE_DISK_TO_DEV;
-                            if (excl_d2h_mode && cold_ri >= 0) {
-                                new_rslot = static_cast<int32_t>(s_rbase + cold_ri);
-                                cmd.host_offset = static_cast<uint64_t>(new_rslot) * static_cast<uint64_t>(slab_bytes);
+                            if (excl_d2h_mode && !disjoint_full && cold_ri >= 0) {
+                                new_rslot = static_cast<int32_t>(rr_base_p + cold_ri);
+                                cmd.host_offset = slot_byte_off(new_rslot, slab_bytes, ram_slot_byte_off);
                             } else {
                                 cmd.host_offset = BOUNCE_HOST_OFFSET;
                             }
@@ -5467,6 +5565,9 @@ __global__ void issue_prefetch_kernel(
         }
         return;
     }
+
+    // In variable-rate disjoint_full mode, never overwrite persistent VRAM without D2H demotion.
+    if (disjoint_full) return;
 
     // Parallel 256-thread snapshot of target layer's VRAM or RAM slot eviction scores (~0.5 us!)
     const int cap = static_cast<int>(min(do_nvme_to_ram ? s_rcap : s_vcap, static_cast<int64_t>(SMEM_CAP)));
