@@ -571,11 +571,19 @@ def test_window_staging_nonzero_first_position_parity(zero_pad):
 
 
 @pytest.mark.parametrize('history_dtype', [torch.bfloat16, torch.float8_e4m3fn])
-@pytest.mark.parametrize('heads,dim,batch', [(4, 128, 1), (4, 128, 4), (8, 128, 2)])
-def test_compiled_mutable_staging_bf16_lossless(history_dtype, heads, dim, batch):
+@pytest.mark.parametrize(
+    'heads,dim,batch,window,capacity',
+    [
+        (4, 128, 1, 2048, 2176),
+        (4, 128, 4, 2048, 2176),
+        (8, 128, 2, 2048, 2176),
+        # 1 * 65 * 3 * (128 // 4) = 6240 vectors (6240 % 128 == 96) exercises the CTA tail guard.
+        (3, 128, 1, 64, 65),
+    ],
+)
+def test_compiled_mutable_staging_bf16_lossless(history_dtype, heads, dim, batch, window, capacity):
     torch.manual_seed(941)
     device = torch.device("cuda:0")
-    window, capacity = 2048, 2176
     backing = torch.randn((batch + 1, 2, window, heads, dim), device=device).to(history_dtype)
     history = backing[:, 0], backing[:, 1]
     values = tuple(torch.randn((batch * 8, heads, dim), device=device).bfloat16() * 100.0 for _ in range(2))

@@ -400,12 +400,14 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
     agree_on_release(release, group)
     has_mtp = config.mtp and config.speculative_method == "mtp"
     has_dflash = config.mtp and config.speculative_method == "dflash2"
+    p8_config = None
     if release is not None:
         if has_mtp:
             require_trellismx_mtp_support(release.mtp_layer is not None, f"TrellisMX release {release.root}")
         from .trellismx import p8_settings
 
         # Resolving b12x's in-tree P8 backend here fails before loading when this b12x lacks it.
+        p8_config = p8_settings(per_expert=release.per_expert)
         provenance = (
             f"TrellisMX release {release.manifest_sha256[:12]}"
             f" · carrier {release.carrier_repository}@{release.carrier_revision[:12]}"
@@ -415,7 +417,7 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
             rates = ",".join(release.rate_set)
             bits = f"{release.achieved_bits:.3f} bpw" if release.achieved_bits is not None else "per-expert"
             provenance += f" · {bits} ({rates})"
-        report(f"{provenance} · P8 settings {p8_settings(per_expert=release.per_expert)}")
+        report(f"{provenance} · P8 settings {p8_config}")
     from hyperflare_recipes.components.sm103 import is_sm103
 
     expert_activation = config.expert_activation
@@ -822,17 +824,14 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
         if speculation is not None:
             if has_mtp:
                 from .speculative import PreparedRound
-
-                for batch, width in sorted(config.speculative_shapes, key=lambda shape: shape[0] * shape[1], reverse=True):
-                    name = f"speculative{batch}x{width}"
+            for batch, width in sorted(config.speculative_shapes, key=lambda shape: shape[0] * shape[1], reverse=True):
+                name = f"speculative{batch}x{width}"
+                if has_mtp:
                     operation = PreparedRound(speculation, batch, width, name)
                     operation.prepare()
-                    add(name, operation, "speculative", batch, width, forward_inputs, enabled=True)
-            else:
-                for batch, width in sorted(config.speculative_shapes, key=lambda shape: shape[0] * shape[1], reverse=True):
-                    name = f"speculative{batch}x{width}"
+                else:
                     operation = speculation.round(batch, width, name)
-                    add(name, operation, "speculative", batch, width, forward_inputs, enabled=True)
+                add(name, operation, "speculative", batch, width, forward_inputs, enabled=True)
 
         row_inputs = ("request_state_rows", "row_slot_ids", "row_generations", "live_rows")
         for enabled in graph_modes:
@@ -1004,13 +1003,13 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
     if scoring is not None:
         memory.update(scoring.memory_report())
     if release is not None:
-        from .trellismx import p8_attachments, p8_settings
+        from .trellismx import p8_attachments
 
         # The release prepared, the P8 settings its routed experts were compiled and captured with, and
         # the attachment identities and effective options of the runtimes b12x verified.
         memory["trellismx"] = {
             "manifest_sha256": release.manifest_sha256,
-            "p8": p8_settings(per_expert=release.per_expert),
+            "p8": p8_config,
             "attachments": p8_attachments(weights),
         }
     assets = {"tokenizer": verified_file_asset(assets_root / "tokenizer.json")}

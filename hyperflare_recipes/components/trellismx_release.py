@@ -82,6 +82,47 @@ def parse_trellismx_allocation(manifest: Mapping[str, object]) -> dict[int, int]
     return layers
 
 
+def validate_manifest_files_inventory(
+    manifest: Mapping[str, object],
+    expected_paths: set[str] | frozenset[str],
+    *,
+    expected_label: str = "list each expected sidecar once",
+) -> int:
+    """Validate that ``manifest['files']`` lists each path in ``expected_paths`` once with positive byte size.
+
+    Returns the summed byte count across all listed entries.
+    """
+    files = manifest.get("files")
+    if not isinstance(files, list) or not files:
+        raise ValueError("TrellisMX manifest lists no files")
+    listed_paths = []
+    total_bytes = 0
+    for entry in files:
+        path = entry.get("path") if isinstance(entry, dict) else None
+        size = entry.get("bytes") if isinstance(entry, dict) else None
+        if (
+            not isinstance(path, str)
+            or not path
+            or Path(path).is_absolute()
+            or ".." in Path(path).parts
+            or type(size) is not int
+            or size <= 0
+        ):
+            raise ValueError(f"TrellisMX manifest file entry {entry!r} is invalid")
+        listed_paths.append(path)
+        total_bytes += size
+    expected = set(expected_paths)
+    if len(listed_paths) != len(set(listed_paths)) or set(listed_paths) != expected:
+        missing = sorted(expected - set(listed_paths))
+        unexpected = sorted(set(listed_paths) - expected)
+        repeated = sorted({path for path in listed_paths if listed_paths.count(path) > 1})
+        raise ValueError(
+            f"TrellisMX manifest files must {expected_label}:"
+            f" missing {len(missing)}, unexpected {len(unexpected)}, repeated {len(repeated)}"
+        )
+    return total_bytes
+
+
 def validate_trellismx_manifest(manifest: Mapping[str, object]) -> None:
     """Validate that ``manifest['files']`` matches the canonical per-layer, per-rank sidecar inventory.
 
@@ -90,25 +131,16 @@ def validate_trellismx_manifest(manifest: Mapping[str, object]) -> None:
     respelled, or extra entries raise ``ValueError`` so an incomplete or altered
     download cannot appear complete.
     """
-    files = manifest.get("files")
-    if not isinstance(files, list) or not files:
-        raise ValueError("TrellisMX manifest lists no files")
-    entries = []
-    for entry in files:
-        path = entry.get("path") if isinstance(entry, dict) else None
-        size = entry.get("bytes") if isinstance(entry, dict) else None
-        if (not isinstance(path, str) or not path or Path(path).is_absolute() or ".." in Path(path).parts
-                or type(size) is not int or size <= 0):
-            raise ValueError(f"TrellisMX manifest file entry {entry!r} is invalid")
-        entries.append((path, size))
-    inventory = {sidecar_path(layer, rank, world_size)
-                 for layer, world_size in parse_trellismx_allocation(manifest).items() for rank in range(world_size)}
-    listed = [path for path, _ in entries]
-    if len(listed) != len(set(listed)) or set(listed) != inventory:
-        missing, unexpected = sorted(inventory - set(listed)), sorted(set(listed) - inventory)
-        repeated = sorted({path for path in listed if listed.count(path) > 1})
-        raise ValueError("TrellisMX manifest files must be one sidecar per allocated layer and rank:"
-                         f" missing {missing}, unexpected {unexpected}, repeated {repeated}")
+    inventory = {
+        sidecar_path(layer, rank, world_size)
+        for layer, world_size in parse_trellismx_allocation(manifest).items()
+        for rank in range(world_size)
+    }
+    validate_manifest_files_inventory(
+        manifest,
+        inventory,
+        expected_label="be one sidecar per allocated layer and rank",
+    )
 
 
 def validate_per_expert_trellismx_manifest(manifest: Mapping[str, object]) -> None:
@@ -200,5 +232,6 @@ __all__ = [
     "TRELLISMX_PER_EXPERT_OVERLAY", "expected_per_expert_sidecars",
     "parse_trellismx_allocation", "require_trellismx_mtp_support", "sidecar_path",
     "trellismx_assets_root", "trellismx_files_present",
+    "validate_manifest_files_inventory",
     "validate_per_expert_trellismx_manifest", "validate_trellismx_manifest",
 ]
