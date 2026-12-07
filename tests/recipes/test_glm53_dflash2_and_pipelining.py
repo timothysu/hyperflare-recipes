@@ -1021,6 +1021,7 @@ def test_prepared_draft_with_explicit_templates_skips_pool_draft0_probe_cpu(monk
         block_size=8,
     )
     metadata = SimpleNamespace(
+        starts=torch.zeros((1,), dtype=torch.int64),
         token_ids=torch.zeros((8,), dtype=torch.int64),
         live_counts=torch.tensor([8, 1], dtype=torch.int32),
     )

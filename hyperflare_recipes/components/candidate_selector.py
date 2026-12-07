@@ -37,7 +37,11 @@ class PreparedCandidateSelector:
         if not self.functional_mode:
             self.prepare(hidden)
             return self.projected
-        return self.projection(hidden.flatten(0, -2)).view(*hidden.shape[:-1], self.rank_dim)
+        rank_dim = getattr(self, "rank_dim", None)
+        if rank_dim is None:
+            projection = self.weights["projection"]
+            rank_dim = projection.shape[0] if isinstance(projection, torch.Tensor) else projection.out_features
+        return self.projection(hidden.flatten(0, -2)).view(*hidden.shape[:-1], rank_dim)
 
     def prepare(self, hidden):
         self.projection(hidden.flatten(0, -2))

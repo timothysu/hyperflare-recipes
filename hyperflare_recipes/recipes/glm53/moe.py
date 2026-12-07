@@ -51,7 +51,7 @@ class PreparedGlmMoe:
         if (weights.experts.num_experts != 288 or weights.experts.hidden_size != 4096
                 or weights.experts.intermediate_size not in (512, 1024, 2048)):
             raise ValueError("GLM MoE requires all 288 experts with a TP1/TP2/TP4 intermediate partition")
-        if weights.trellismx_release is not None and (
+        if getattr(weights, "trellismx_release", None) is not None and (
                 weights.experts_a4_prefill
                 or weights.experts.intermediate_size != scratch.shared.intermediate.shape[1]):
             # A TrellisMX sidecar is one rank's contiguous slice of the checkpoint-global
