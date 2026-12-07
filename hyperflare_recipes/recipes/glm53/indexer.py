@@ -348,6 +348,7 @@ class PreparedGlmIndexer:
         s = replace(s, pool_lengths=pool_lengths)
         if self.mode == "prefill":
             page_table = metadata.block_table.expand(rows, -1)
+            s = replace(s, page_table=metadata.block_table)
         else:
             s.page_table.copy_(metadata.block_table[metadata.requests.long()])
             page_table = s.page_table

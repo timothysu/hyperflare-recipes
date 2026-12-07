@@ -463,12 +463,20 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
                                           online_mxfp8=config.online_mxfp8)
         draft_embedding = rank_draft_embedding(weights.tree.model.language_model.embed_tokens.weight, shard)
         if config.draft_head_quantization is not None:
-            from hyperflare_recipes.components.vocabulary import mxfp8_draft_head, nvfp4_draft_head
+            from hyperflare_recipes.components.vocabulary import (
+                mxfp8_draft_head,
+                nvfp4_draft_head,
+                nvfp4_draft_projection,
+            )
 
-            if not isinstance(weights.head, torch.Tensor) or weights.head.dtype != torch.bfloat16:
-                raise ValueError("draft head conversion requires BF16 target vocabulary weights")
-            converters = {"mxfp8": mxfp8_draft_head, "nvfp4": nvfp4_draft_head}
-            draft_head = converters[config.draft_head_quantization](weights.head)
+            if config.draft_head_quantization == "mxfp8":
+                if not isinstance(weights.head, torch.Tensor) or weights.head.dtype != torch.bfloat16:
+                    raise ValueError("MXFP8 draft head conversion requires BF16 target vocabulary weights")
+                draft_head = mxfp8_draft_head(weights.head)
+            elif isinstance(weights.head, torch.Tensor) and weights.head.dtype == torch.bfloat16:
+                draft_head = nvfp4_draft_head(weights.head)
+            else:
+                draft_head = nvfp4_draft_projection(weights.head)
     torch.cuda.empty_cache()
     if torch.cuda.get_device_properties(device).is_integrated:
         from ignition.preparation.host_memory import release_page_cache

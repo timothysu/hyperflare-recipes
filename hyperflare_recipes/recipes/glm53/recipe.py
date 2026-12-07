@@ -167,9 +167,14 @@ class Glm53Parameters(RecipeParameters):
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
+        if self.draft_quantization.draft_head_quantization == "mxfp8":
+            if self.speculation is None or self.speculation.method != "dflash2":
+                raise UsageError("--draft-head-quantization mxfp8 requires --speculative-method dflash2")
         if self.draft_projection_quantization is not None:
             if self.speculation is None or self.speculation.draft_tokens < 1:
                 raise UsageError("draft projection quantization requires positive learned draft depth")
+            if self.speculation.method != "mtp":
+                raise UsageError("--draft-projection-quantization requires MTP speculation")
         if self.row_shard_attention and not self.row_shard_prefill:
             raise UsageError("--row-shard-attention requires --row-shard-prefill")
         if self.row_shard_prefill:

@@ -36,14 +36,16 @@ def _load_history_u8(ptrs, mask, HIST_IS_FP8: tl.constexpr):
         # Canonicalize negative FP8 E4M3 NaN (0xFF) to positive NaN (0x7F) to match window_attention.stage_windows.
         raw = tl.load(ptrs, mask=mask, other=0.0).to(tl.uint8, bitcast=True)
         return tl.where(raw == 255, 127, raw)
-    return tl.load(ptrs, mask=mask, other=0.0).to(tl.float32).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
+    else:
+        return tl.load(ptrs, mask=mask, other=0.0).to(tl.float32).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
 
 
 @triton.jit
 def _load_history_u16(ptrs, mask, HIST_IS_FP8: tl.constexpr):
     if HIST_IS_FP8:
         return tl.load(ptrs, mask=mask, other=0.0).to(tl.float32).to(tl.bfloat16).to(tl.uint16, bitcast=True)
-    return tl.load(ptrs, mask=mask, other=0.0).to(tl.uint16, bitcast=True)
+    else:
+        return tl.load(ptrs, mask=mask, other=0.0).to(tl.uint16, bitcast=True)
 
 
 @triton.jit
@@ -193,6 +195,8 @@ def _launch_window_stage(
         output_key.dtype == torch.bfloat16,
         num_warps=num_warps,
     )
+
+
 def _row_spans(tensor):
     inner = tensor.element_size() * (1 + sum((n - 1) * s for n, s in zip(tensor.shape[1:], tensor.stride()[1:])))
     base, step = tensor.data_ptr(), tensor.stride(0) * tensor.element_size()

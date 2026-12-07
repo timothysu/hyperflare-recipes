@@ -750,6 +750,7 @@ class PreparedGlmMLA:
             attended = attention(absorbed, physical[start:end], visible[start:end],
                 selected_lengths[start:end], cache=s.slab.view(-1, 64, 528))
             expand(attended.transpose(0, 1), output=s.expanded[start:end].transpose(0, 1))
+        return visible
 
     def rebind_pages(self):
         """Write and attend through the state's current page pools after they were replaced."""
@@ -843,6 +844,7 @@ class PreparedGlmMLA:
         chain_result = chain.finish(chain_pending, selected_indices) if chain is not None else None
         if self.context is None:
             visible = (metadata.positions + 1).to(torch.int32)
+            s = replace(s, visible=visible)
             if self.sm103_prefill:
                 end = metadata.positions.max().reshape(1) + 1
                 attended = self.attention(chain_result if chain_result is not None else s.absorbed_query,
@@ -852,9 +854,11 @@ class PreparedGlmMLA:
                     selected_indices, visible, selected_lengths, cache=self.cache)
             self.value_expansion(attended.transpose(0, 1), output=s.expanded.transpose(0, 1))
         elif self.mode == "prefill":
-            self.attend_gathered_context(s, metadata, query, selected_indices, selected_lengths)
+            visible = self.attend_gathered_context(s, metadata, query, selected_indices, selected_lengths)
+            s = replace(s, visible=visible)
         else:
             visible = self.context.shards.local_tokens(metadata.positions + 1).to(torch.int32)
+            s = replace(s, visible=visible)
             for start, end, absorb, gather, attention, combine, expand in self.slices:
                 count = end - start
                 absorbed = s.absorbed_query[start:end] if chain is not None else absorb(query[start:end].transpose(0, 1)).transpose(0, 1)

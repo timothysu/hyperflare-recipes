@@ -309,8 +309,6 @@ class PreparedDecoder:
                  scoring=None, vision=None, row_shard_prefill=False, row_shard_attention=False, row_shard_exchange=None,
                  kda_templates=None, mla_templates=None,
                  boundary_runtime=None, sharded_feedback=False, sample: bool = True):
-        if not sample and mode != "prefill":
-            raise ValueError("GLM non-sampling decoder requires prefill mode")
         language = weights.tree.model.language_model
         if len(weights.layers) != 45 or len(language.layers) != 45 or len(state.layers) != 45:
             raise ValueError("GLM text execution requires all 45 decoder layers")
