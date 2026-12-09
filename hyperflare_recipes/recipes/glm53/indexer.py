@@ -32,7 +32,7 @@ def _select_rows(page_table_width: int) -> int:
     return max(_SELECT_ROWS_MIN, min(_SELECT_ROWS_MAX, budgeted))
 
 
-def gather_candidates(gathers, slices, candidates, shape, *, dependencies=()):
+def gather_candidates(gathers, slices, candidates, shape):
     """Gather every rank's packed FP32 (score, pool) candidates slice by slice into FP32 `shape` rows.
 
     Each gather writes plain row slices of one BF16 buffer, viewed as FP32 pairs only after the last one.
@@ -41,11 +41,8 @@ def gather_candidates(gathers, slices, candidates, shape, *, dependencies=()):
     rows = candidates.shape[0]
     packed = candidates.view(torch.bfloat16).view(rows, -1)
     gathered = torch.empty((rows, shape[1] * shape[2] * 2), dtype=torch.bfloat16, device=candidates.device)
-    for index, (gather, (start, end)) in enumerate(zip(gathers, slices, strict=True)):
-        if index == 0 and dependencies:
-            gather(packed[start:end], output=gathered[start:end], dependencies=dependencies)
-        else:
-            gather(packed[start:end], output=gathered[start:end])
+    for gather, (start, end) in zip(gathers, slices, strict=True):
+        gather(packed[start:end], output=gathered[start:end])
     return gathered.view(torch.float32).view(shape)
 
 

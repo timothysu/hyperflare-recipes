@@ -304,8 +304,17 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
                          ranks=ranks, checkpoint=plan.checkpoint)
 
 
-_TRELLISMX_V2_CARRIER_BYTES = 19_339_524_984
-_TRELLISMX_V2_SIDECAR_BYTES = 91_966_908_114
+@dataclass(frozen=True)
+class _TrellisMxV2Bytes:
+    carrier: int = 19_339_524_984
+    sidecars: int = 91_966_908_114
+
+    @property
+    def total(self) -> int:
+        return self.carrier + self.sidecars
+
+
+_TRELLISMX_V2_BYTES = _TrellisMxV2Bytes()
 
 # Four-rate per-expert ({k2,p25,k3,k4}) CSF TrellisMX 2.375 bpw QEC release:
 # 18.01 GiB root-level BF16 carrier (19,339,524,984 payload bytes, including all
@@ -317,8 +326,8 @@ _TRELLISMX_PER_EXPERT_CHECKPOINT = Checkpoint(
     repository="brandonmusic/GLM-5.3-Flash-TrellisMX-2.375bpw-QEC",
     revision="a3f64a5c24c76af785f260829051df1400c8d5b4",
     architecture="Glm5NextForConditionalGeneration",
-    stored_bytes=_TRELLISMX_V2_CARRIER_BYTES + _TRELLISMX_V2_SIDECAR_BYTES,
-    device_bytes=_TRELLISMX_V2_CARRIER_BYTES + _TRELLISMX_V2_SIDECAR_BYTES,
+    stored_bytes=_TRELLISMX_V2_BYTES.total,
+    device_bytes=_TRELLISMX_V2_BYTES.total,
     expansion_bytes=17_826_328_030,
     draft_bytes=0,
     ranks={2: _RANKS[2], 4: _RANKS[4]},
@@ -337,11 +346,13 @@ def inspect_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint |
     if manifest is None:
         return None
     validate_per_expert_trellismx_manifest(manifest)
-    if Path(replacement.repository).is_absolute() and not trellismx_files_present(metadata, manifest=manifest):
+    sidecar_bytes = int(manifest["total_sidecar_bytes"])
+    if Path(replacement.repository).is_absolute() and not trellismx_files_present(
+        metadata, expected_total_bytes=sidecar_bytes
+    ):
         raise UsageError(
             f"{metadata} lacks the complete 168-file per-expert TrellisMX sidecar set matching manifest total_sidecar_bytes"
         )
-    sidecar_bytes = int(manifest["total_sidecar_bytes"])
     if "files" in manifest:
         try:
             listed_bytes = validate_manifest_files_inventory(manifest, expected_per_expert_sidecars())
@@ -356,8 +367,8 @@ def inspect_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint |
     else:
         total_stored = replacement.stored_bytes + sidecar_bytes
     qualified = _TRELLISMX_PER_EXPERT_CHECKPOINT
-    scale = total_stored / qualified.stored_bytes
-    sidecar_scale = sidecar_bytes / _TRELLISMX_V2_SIDECAR_BYTES
+    scale = total_stored / _TRELLISMX_V2_BYTES.total
+    sidecar_scale = sidecar_bytes / _TRELLISMX_V2_BYTES.sidecars
     return replace(
         replacement,
         stored_bytes=total_stored,

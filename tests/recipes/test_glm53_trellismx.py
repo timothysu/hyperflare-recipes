@@ -13,7 +13,9 @@ from pathlib import Path
 
 import pytest
 
-from hyperflare_recipes.components.trellismx_release import TRELLISMX_OVERLAY, trellismx_assets_root
+from ignition.preparation.checkpoint import checkpoint_assets_root, read_overlay_manifest
+
+from hyperflare_recipes.components.trellismx_release import TRELLISMX_OVERLAY
 from hyperflare_recipes.recipes.glm53.trellismx import (
     BITS, CHECKPOINT_ID, GLOBAL_INTERMEDIATE, HIDDEN_SIZE, MANIFEST_SCHEMA, MTP_LAYER, NUM_EXPERTS,
     SIDECAR_CONTRACT, SIDECAR_IDENTITY, SWIGLU_LIMIT, TENSOR_DTYPES, TOP_K,
@@ -285,19 +287,19 @@ def test_a_local_release_is_a_hub_cache_snapshot_of_the_published_checkpoint(tmp
 
 def test_the_assets_root_moves_a_release_to_its_carrier(build, tmp_path):
     release = build()
-    assert trellismx_assets_root(release) == release / "carrier"
-    assert trellismx_assets_root(tmp_path) == tmp_path
+    assert checkpoint_assets_root(release, TRELLISMX_OVERLAY) == release / "carrier"
+    assert checkpoint_assets_root(tmp_path, None) == tmp_path
 
 
 def test_the_assets_root_ignores_another_recipes_manifest(tmp_path):
     (tmp_path / "trellismx-manifest.json").write_text(json.dumps({"schema": "ds41-trellismx-k4-tp4.v1"}))
-    assert trellismx_assets_root(tmp_path) == tmp_path
+    assert read_overlay_manifest(tmp_path, TRELLISMX_OVERLAY) is None
 
 
 def test_the_assets_root_rejects_a_release_without_a_carrier_index(tmp_path):
     (tmp_path / "trellismx-manifest.json").write_text(json.dumps({"schema": MANIFEST_SCHEMA}))
     with pytest.raises(ValueError, match="lacks safetensors assets under 'carrier'"):
-        trellismx_assets_root(tmp_path)
+        checkpoint_assets_root(tmp_path, TRELLISMX_OVERLAY)
 
 
 def test_detection_accepts_a_complete_release(build):
@@ -349,7 +351,7 @@ def test_an_unreadable_manifest_never_passes_for_a_plain_checkpoint(build):
     with pytest.raises(ValueError, match="unreadable"):
         is_trellismx_overlay(root)
     with pytest.raises(ValueError, match="trellismx-manifest.json"):
-        trellismx_assets_root(root)
+        checkpoint_assets_root(root, TRELLISMX_OVERLAY)
     assert _snapshot_cached(root, TRELLISMX_OVERLAY) is False
     with pytest.raises(UsageError, match="unreadable overlay manifest"):
         resolve(str(root))
@@ -527,7 +529,6 @@ def test_planning_offers_only_tensor_parallel_four_for_the_release():
     from dataclasses import replace
     from ignition import planning
     from ignition.errors import CapacityError
-    from ignition.parameters import VisionParameters
     from hyperflare_recipes.recipes import resolve
 
     model = resolve("glm-5.3-flash-trellismx")
@@ -1039,7 +1040,7 @@ def test_the_report_requires_a_live_runtime_on_every_trellismx_layer(monkeypatch
         return types.SimpleNamespace(mlp=MoEWeights(None, None, experts, None, trellismx_release=release))
 
     def entry(live):
-        options = types.SimpleNamespace(as_dict=lambda: {"down_remainder": "rp2", "mac_override": None})
+        options = trellismx_p8.TrellisMxP8Options({"p8_down_remainder": "rp2", "mac_override": None})
         return types.SimpleNamespace(live=live, identity="a" * 64, options=options)
 
     attached = {"layer": entry(True), "mtp": entry(True), "plain": None}
@@ -1048,7 +1049,7 @@ def test_the_report_requires_a_live_runtime_on_every_trellismx_layer(monkeypatch
     layers = [types.SimpleNamespace(mlp=types.SimpleNamespace()), moe("layer"), moe("plain", release=None)]
     weights = types.SimpleNamespace(layers=layers, mtp=moe("mtp"))
     assert p8_attachments(weights) == {"identities": ["a" * 64],
-                                       "options": [{"down_remainder": "rp2", "mac_override": None}]}
+                                       "options": [{"p8_down_remainder": "rp2", "mac_override": None}]}
     attached["mtp"] = entry(False)
     with pytest.raises(RuntimeError, match="without a live P8 runtime"):
         p8_attachments(weights)

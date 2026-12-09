@@ -480,3 +480,11 @@
     2.375 bpw QEC overlay alias (`glm-5.3-flash-trellismx-2375-qec`). Close
     when `qualify/glm53_trellismx.py` passes against the pinned uniform K4
     release or the alias is removed.
+
+[ ] Consolidate TrellisMX overlay and sidecar-loading conventions across
+    `hyperflare_recipes/components/trellismx_release.py` (declarative
+    `CheckpointOverlay` used by `recipes/glm53/`) and
+    `hyperflare_recipes/recipes/deepseek41/trellismx.py` (recipe-local
+    guarded-import loader). Close once both recipes share a single overlay
+    manifest/validation contract and duplicate sidecar-parsing helpers are
+    removed.

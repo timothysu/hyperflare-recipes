@@ -13,6 +13,9 @@ import os
 from pathlib import Path
 
 import pytest
+from ignition.preparation.checkpoint import checkpoint_assets_root, read_overlay_manifest
+
+from hyperflare_recipes.components.trellismx_release import CARRIER_DIRECTORY, TRELLISMX_OVERLAY
 
 VARIABLE = "FLARE_TRELLISMX_RELEASE"
 
@@ -26,15 +29,20 @@ def _release() -> Path:
     return resolve("glm-5.3-flash-trellismx").snapshot(hub_cache)
 
 
-from hyperflare_recipes.components.trellismx_release import CARRIER_DIRECTORY, trellismx_assets_root
+def _carrier_root(root: Path) -> Path:
+    v1_manifest = read_overlay_manifest(root, TRELLISMX_OVERLAY)
+    if v1_manifest is not None:
+        return checkpoint_assets_root(root, TRELLISMX_OVERLAY, manifest=v1_manifest)
+    return root
+
 
 RELEASE = _release()
 if VARIABLE in os.environ:
-    CARRIER = trellismx_assets_root(RELEASE)
+    CARRIER = _carrier_root(RELEASE)
     _RELEASE_AVAILABLE = True
 else:
     try:
-        CARRIER = trellismx_assets_root(RELEASE)
+        CARRIER = _carrier_root(RELEASE)
     except ValueError:
         # A metadata-only HF hub cache snapshot (for example from `ignition plan`) has
         # trellismx-manifest.json without downloaded carrier weights and is not a local release.

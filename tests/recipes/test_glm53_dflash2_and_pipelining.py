@@ -312,7 +312,7 @@ def test_glm53_dflash2_mxfp8_real_checkpoint_load_context_and_draft_cuda(world_r
 
         def step():
             ctx(aux, counts, ctx_meta)
-            (unary, ids), sel_features = draft(draft_meta)
+            (unary, ids), sel_features, _ = draft(draft_meta)
             scores = draft.selector.score_shortlist(
                 torch.tensor([42], device=device, dtype=torch.int64), 1, sel_features, unary, ids
             )
@@ -650,7 +650,7 @@ def test_glm53_indexer_select_rows_scales_with_page_table_width():
 
 
 def test_glm53_candidate_slices_pcie_vs_roce_cpu():
-    """Verify PCIe candidate gathers widen to 2048 rows while RoCE/head slices stay 512, and dependencies wire cleanly."""
+    """Verify PCIe candidate gathers widen to 2048 rows while RoCE/head slices stay 512."""
     from hyperflare_recipes.recipes.glm53.dcp import CANDIDATE_SLICE_ROWS, SLICE_ROWS, ContextParallel, ContextShards
     from hyperflare_recipes.recipes.glm53.indexer import gather_candidates
 
@@ -663,22 +663,19 @@ def test_glm53_candidate_slices_pcie_vs_roce_cpu():
     assert cp_pcie.candidate_slices(4096) == [(0, 2048), (2048, 4096)]
     assert cp_roce.candidate_slices(4096) == [(s, s + 512) for s in range(0, 4096, 512)]
 
-    seen_deps = []
+    seen_slices = []
 
     class RecordingGather:
-        def __call__(self, source, output=None, *, dependencies=()):
-            seen_deps.append(tuple(dependencies))
+        def __call__(self, source, output=None):
+            seen_slices.append(tuple(source.shape))
             output[:, :source.shape[1]].copy_(source)
             output[:, source.shape[1]:].copy_(source)
             return output
 
     cand = torch.randn((4096, 512, 2), dtype=torch.float32)
-    dep = torch.zeros(1)
     slices = cp_pcie.candidate_slices(4096)
-    gathered = gather_candidates([RecordingGather(), RecordingGather()], slices, cand, (4096, 1024, 2), dependencies=(dep,))
-    assert len(seen_deps) == 2
-    assert seen_deps[0] == (dep,)
-    assert seen_deps[1] == ()
+    gathered = gather_candidates([RecordingGather(), RecordingGather()], slices, cand, (4096, 1024, 2))
+    assert seen_slices == [(2048, 2048), (2048, 2048)]
     assert torch.equal(gathered[:, :512].view(torch.int32), cand.view(torch.int32))
     assert torch.equal(gathered[:, 512:].view(torch.int32), cand.view(torch.int32))
 
@@ -1051,7 +1048,7 @@ def test_prepared_draft_with_explicit_templates_skips_pool_draft0_probe_cpu(monk
 
 
 def test_sparse_mla_in_scratch_bounds_guard_cpu(monkeypatch):
-    """_finalize_functional disables scratch output/LSE aliasing when offsets exceed scratch_nbytes."""
+    """_finalize_functional disables scratch aliasing on out-of-bounds, unaligned, or mismatched-caps layouts."""
     import sys
     import types
 
@@ -1061,14 +1058,24 @@ def test_sparse_mla_in_scratch_bounds_guard_cpu(monkeypatch):
     out_bytes = rows * heads * v_dim * torch.bfloat16.itemsize  # 256
     lse_bytes = rows * heads * 4  # 32
 
-    def _run_case(scratch_nbytes, out_off, lse_off, *, return_lse):
+    def _run_case(
+        scratch_nbytes,
+        out_off,
+        lse_off,
+        *,
+        return_lse,
+        caps_rows=rows,
+        caps_heads=heads,
+        caps_v_dim=v_dim,
+        lse_shape=None,
+    ):
         fake_state = SimpleNamespace(
             caps=SimpleNamespace(
                 head_major_output=False,
                 dtype=torch.bfloat16,
-                max_q_rows=rows,
-                num_q_heads=heads,
-                v_head_dim=v_dim,
+                max_q_rows=caps_rows,
+                num_q_heads=caps_heads,
+                v_head_dim=caps_v_dim,
             ),
             layout=SimpleNamespace(
                 layout=SimpleNamespace(
@@ -1089,12 +1096,13 @@ def test_sparse_mla_in_scratch_bounds_guard_cpu(monkeypatch):
         op.inputs = {"kv_cache": torch.empty(1, dtype=torch.uint8), "attention_sink": None}
         op.output_layout = ((rows, heads, v_dim), (heads * v_dim, v_dim, 1), torch.bfloat16)
         op.return_lse = return_lse
-        op.lse_layout = ((rows, heads), (heads, 1)) if return_lse else None
+        effective_lse_shape = (rows, heads) if lse_shape is None else lse_shape
+        op.lse_layout = (effective_lse_shape, (effective_lse_shape[1], 1)) if return_lse else None
         op.output = op.lse = op.binding = op._finalize = None
         op._finalize_functional()
         return op._scratch_output_view, op._scratch_lse_view
 
-    # In-bounds output and LSE views enable scratch aliasing.
+    # In-bounds, dtype-aligned output and LSE views enable scratch aliasing.
     out_view, lse_view = _run_case(512, 0, 256, return_lse=True)
     assert out_view == (0, out_bytes, (rows, heads, v_dim), torch.bfloat16)
     assert lse_view == (256, 256 + lse_bytes, (rows, heads))
@@ -1107,6 +1115,17 @@ def test_sparse_mla_in_scratch_bounds_guard_cpu(monkeypatch):
     # Out-of-bounds or negative LSE offset disables both views when return_lse=True.
     assert _run_case(out_bytes + lse_bytes - 4, 0, out_bytes, return_lse=True) == (None, None)
     assert _run_case(512, 0, -4, return_lse=True) == (None, None)
+
+    # Unaligned output (BF16 = 2B) or LSE (FP32 = 4B) byte offsets disable scratch aliasing.
+    assert _run_case(512, 1, 256, return_lse=False) == (None, None)
+    assert _run_case(512, 0, 258, return_lse=True) == (None, None)
+
+    # Mismatched caps dimensions against output_layout or lse_layout disable scratch aliasing.
+    assert _run_case(512, 0, 256, return_lse=False, caps_rows=rows - 1) == (None, None)
+    assert _run_case(512, 0, 256, return_lse=False, caps_heads=heads + 1) == (None, None)
+    assert _run_case(512, 0, 256, return_lse=False, caps_v_dim=v_dim * 2) == (None, None)
+    assert _run_case(512, 0, 256, return_lse=True, lse_shape=(rows + 1, heads)) == (None, None)
+    assert _run_case(512, 0, 256, return_lse=True, lse_shape=(rows, heads + 1)) == (None, None)
 
 
 def test_dflash2_mxfp8_manifest_validation_synthetic_cpu(tmp_path):

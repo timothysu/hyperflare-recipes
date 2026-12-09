@@ -4,13 +4,15 @@
 """TrellisMX overlay checkpoint layout and manifest validation.
 
 A TrellisMX release overlays per-layer, per-rank routed-expert sidecars on a
-carrier directory. The release root holds the manifest, sidecars, and encoder
-transform while the safetensors index, tokenizer, chat template, and generation
-configuration live under ``carrier/``.
+carrier checkpoint. Uniform-rate v1 releases (``TRELLISMX_OVERLAY``) place the
+manifest, sidecars, and encoder transform at the release root and the carrier
+safetensors index, tokenizer, chat template, and generation configuration under
+``carrier/``. Per-expert v2 releases (``TRELLISMX_PER_EXPERT_OVERLAY``) place
+the BF16 carrier files at the release root alongside ``trellismx-manifest.json``
+and ``sidecars/``.
 
-``TRELLISMX_OVERLAY`` plugs this layout into core Ignition's generic
-``CheckpointOverlay`` contract without importing PyTorch, Transformers, or
-Heliopause.
+Both overlays plug into core Ignition's generic ``CheckpointOverlay`` contract
+without importing PyTorch, Transformers, or Heliopause.
 """
 
 from __future__ import annotations
@@ -19,10 +21,6 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from ignition.declaration import CheckpointOverlay
-from ignition.preparation.checkpoint import (
-    checkpoint_assets_root,
-    read_overlay_manifest,
-)
 
 MANIFEST_NAME = "trellismx-manifest.json"
 MANIFEST_SCHEMA = "trellismx.hf-overlay-release.v1"
@@ -30,7 +28,7 @@ PER_EXPERT_MANIFEST_SCHEMA = "trellismx-p8-per-expert-release.v2"
 PER_EXPERT_FIRST_LAYER = 3
 PER_EXPERT_LAST_LAYER = 44
 PER_EXPERT_WORLD_SIZE = 4
-SUPPORTED_WORLD_SIZES = (1, 2, 4)
+SUPPORTED_WORLD_SIZES = (4,)
 PER_EXPERT_SCALE_STORAGES = ("plain", "csf")
 CARRIER_DIRECTORY = "carrier"
 SIDECAR_DIRECTORY = "sidecars"
@@ -183,31 +181,8 @@ TRELLISMX_PER_EXPERT_OVERLAY = CheckpointOverlay(
 )
 
 
-def trellismx_assets_root(root: str | Path) -> Path:
-    """Return the directory holding ``root``'s safetensors index and frontend assets.
-
-    Returns ``root / carrier`` for v1 overlay releases and ``root`` for both
-    v2 per-expert releases (root-level BF16 carrier) and plain checkpoints.
-    """
-    resolved = Path(root).expanduser()
-    v1_manifest = read_overlay_manifest(resolved, TRELLISMX_OVERLAY)
-    if v1_manifest is not None:
-        return checkpoint_assets_root(resolved, TRELLISMX_OVERLAY, manifest=v1_manifest)
-    return resolved
-
-
-def trellismx_files_present(root: str | Path, *, manifest: dict | None = None) -> bool:
-    """Report whether all 168 v2 per-expert sidecar files exist with positive sizes summing to total_sidecar_bytes.
-
-    When ``manifest`` is provided, use that already-validated manifest instead of re-reading it from disk.
-    """
-    if manifest is None:
-        per_expert = read_overlay_manifest(root, TRELLISMX_PER_EXPERT_OVERLAY)
-        if per_expert is None:
-            return False
-        validate_per_expert_trellismx_manifest(per_expert)
-    else:
-        per_expert = manifest
+def trellismx_files_present(root: str | Path, *, expected_total_bytes: int) -> bool:
+    """Report whether all 168 v2 per-expert sidecar files exist with positive sizes summing to ``expected_total_bytes``."""
     sidecars_dir = Path(root).expanduser() / SIDECAR_DIRECTORY
     if not sidecars_dir.is_dir():
         return False
@@ -220,7 +195,7 @@ def trellismx_files_present(root: str | Path, *, manifest: dict | None = None) -
     return (
         set(present) == expected
         and all(size > 0 for size in present.values())
-        and sum(present.values()) == int(per_expert["total_sidecar_bytes"])
+        and sum(present.values()) == int(expected_total_bytes)
     )
 
 
@@ -231,7 +206,7 @@ __all__ = [
     "SUPPORTED_WORLD_SIZES", "TRANSFORM_PATH", "TRELLISMX_OVERLAY",
     "TRELLISMX_PER_EXPERT_OVERLAY", "expected_per_expert_sidecars",
     "parse_trellismx_allocation", "require_trellismx_mtp_support", "sidecar_path",
-    "trellismx_assets_root", "trellismx_files_present",
+    "trellismx_files_present",
     "validate_manifest_files_inventory",
     "validate_per_expert_trellismx_manifest", "validate_trellismx_manifest",
 ]

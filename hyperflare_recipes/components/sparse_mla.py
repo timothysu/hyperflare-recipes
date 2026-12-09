@@ -66,8 +66,8 @@ def _fake_attend_in_scratch(query, cache, selected, lengths, selected_lengths, s
     pass
 
 
-def _fits_in_scratch(offset: int, nbytes: int, scratch_nbytes: int) -> bool:
-    return 0 <= offset and offset + nbytes <= scratch_nbytes
+def _fits_in_scratch(offset: int, nbytes: int, scratch_nbytes: int, align: int = 1) -> bool:
+    return 0 <= offset and offset % align == 0 and offset + nbytes <= scratch_nbytes
 
 
 class PreparedLatentCacheWriter:
@@ -173,19 +173,24 @@ class PreparedSparseMLA:
                 # zero-filling and copying 67+ MB per prefill attention slice.
                 expected_stride = (out_shape[1] * out_shape[2], out_shape[2], 1)
                 if (not layout.split and not caps.head_major_output
-                        and out_dtype == caps.dtype and out_stride == expected_stride):
+                        and out_dtype == caps.dtype and out_stride == expected_stride
+                        and out_shape[0] <= int(caps.max_q_rows)
+                        and out_shape[1] == int(caps.num_q_heads)
+                        and out_shape[2] == int(caps.v_head_dim)):
                     full_out_shape = (int(caps.max_q_rows), int(caps.num_q_heads), int(caps.v_head_dim))
                     out_off = int(layout.output_offset_bytes)
                     out_bytes = full_out_shape[0] * full_out_shape[1] * full_out_shape[2] * out_dtype.itemsize
-                    out_fits = _fits_in_scratch(out_off, out_bytes, scratch_nbytes)
+                    out_fits = _fits_in_scratch(out_off, out_bytes, scratch_nbytes, out_dtype.itemsize)
                     lse_view = None
                     if self.return_lse:
                         lse_shape, lse_stride = self.lse_layout
-                        if lse_stride == (lse_shape[1], 1):
+                        if (lse_stride == (lse_shape[1], 1)
+                                and lse_shape[0] <= int(caps.max_q_rows)
+                                and lse_shape[1] == int(caps.num_q_heads)):
                             full_lse_shape = (int(caps.max_q_rows), int(caps.num_q_heads))
                             lse_off = int(layout.final_lse_offset_bytes)
                             lse_bytes = full_lse_shape[0] * full_lse_shape[1] * 4
-                            if _fits_in_scratch(lse_off, lse_bytes, scratch_nbytes):
+                            if _fits_in_scratch(lse_off, lse_bytes, scratch_nbytes, 4):
                                 lse_view = (lse_off, lse_off + lse_bytes, full_lse_shape)
                     if out_fits and (not self.return_lse or lse_view is not None):
                         self._scratch_output_view = (out_off, out_off + out_bytes, full_out_shape, out_dtype)

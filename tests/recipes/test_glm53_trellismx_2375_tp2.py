@@ -18,7 +18,6 @@ from hyperflare_recipes.components.trellismx_release import (
     PER_EXPERT_MANIFEST_SCHEMA,
     TRELLISMX_PER_EXPERT_OVERLAY,
     expected_per_expert_sidecars,
-    trellismx_assets_root,
     trellismx_files_present,
     validate_per_expert_trellismx_manifest,
 )
@@ -287,11 +286,14 @@ def test_real_2375_checkpoint_resolution_planning_and_vision_audit():
     assert resolved.checkpoint.device_bytes == 111_306_433_098
     assert resolved.checkpoint.expansion_bytes == 17_826_328_030
     assert resolved.checkpoint.draft_bytes == 0
-    from ignition.preparation.checkpoint import read_overlay_manifest
+    from ignition.preparation.checkpoint import checkpoint_assets_root, read_overlay_manifest
 
-    assert read_overlay_manifest(CHECKPOINT_2375, TRELLISMX_PER_EXPERT_OVERLAY)["schema"] == PER_EXPERT_MANIFEST_SCHEMA
-    assert trellismx_assets_root(CHECKPOINT_2375) == CHECKPOINT_2375
-    assert trellismx_files_present(CHECKPOINT_2375) is True
+    manifest_2375 = read_overlay_manifest(CHECKPOINT_2375, TRELLISMX_PER_EXPERT_OVERLAY)
+    assert manifest_2375["schema"] == PER_EXPERT_MANIFEST_SCHEMA
+    assert checkpoint_assets_root(CHECKPOINT_2375, TRELLISMX_PER_EXPERT_OVERLAY) == CHECKPOINT_2375
+    assert trellismx_files_present(
+        CHECKPOINT_2375, expected_total_bytes=int(manifest_2375["total_sidecar_bytes"])
+    ) is True
     resolved.verify(CHECKPOINT_2375.parent)
 
     from dataclasses import replace
@@ -429,7 +431,7 @@ def test_local_v2_resolution_accounts_for_sidecar_bytes_and_rejects_missing_side
     one_sidecar = root / "sidecars" / "p8-layer-003-tp4-rank-0.safetensors"
     with open(one_sidecar, "wb") as handle:
         handle.truncate(sidecar_bytes)
-    assert trellismx_files_present(root) is False
+    assert trellismx_files_present(root, expected_total_bytes=sidecar_bytes) is False
     with pytest.raises(UsageError, match="168-file"):
         core_resolve(str(root), recipes=recipes())
     one_sidecar.unlink()
@@ -437,7 +439,7 @@ def test_local_v2_resolution_accounts_for_sidecar_bytes_and_rejects_missing_side
     # 167 of 168 files summing to total_sidecar_bytes must also be rejected.
     created_167 = _populate_per_expert_sidecars(root, sidecar_bytes, omit=1)
     assert len(created_167) == 167
-    assert trellismx_files_present(root) is False
+    assert trellismx_files_present(root, expected_total_bytes=sidecar_bytes) is False
     with pytest.raises(UsageError, match="168-file"):
         core_resolve(str(root), recipes=recipes())
     for path in created_167:
@@ -446,7 +448,7 @@ def test_local_v2_resolution_accounts_for_sidecar_bytes_and_rejects_missing_side
     # All 168 files with wrong total byte count must be rejected.
     created_wrong_total = _populate_per_expert_sidecars(root, sidecar_bytes - 16, omit=0)
     assert len(created_wrong_total) == 168
-    assert trellismx_files_present(root) is False
+    assert trellismx_files_present(root, expected_total_bytes=sidecar_bytes) is False
     with pytest.raises(UsageError, match="total_sidecar_bytes"):
         core_resolve(str(root), recipes=recipes())
     for path in created_wrong_total:
@@ -460,9 +462,8 @@ def test_local_v2_resolution_accounts_for_sidecar_bytes_and_rejects_missing_side
     assert resolved.checkpoint.stored_bytes == 111_306_433_098
     assert resolved.checkpoint.device_bytes == 111_306_433_098
     assert resolved.checkpoint.expansion_bytes == 17_826_328_030
-    assert trellismx_files_present(root) is True
-    assert trellismx_files_present(root, manifest={"total_sidecar_bytes": sidecar_bytes}) is True
-    assert trellismx_files_present(root, manifest={"total_sidecar_bytes": sidecar_bytes - 1}) is False
+    assert trellismx_files_present(root, expected_total_bytes=sidecar_bytes) is True
+    assert trellismx_files_present(root, expected_total_bytes=sidecar_bytes - 1) is False
 
     # A zero-byte sidecar file inside the 168-file set must be rejected even if total bytes match.
     first_size = created_168[0].stat().st_size
@@ -471,17 +472,17 @@ def test_local_v2_resolution_accounts_for_sidecar_bytes_and_rejects_missing_side
         handle.truncate(0)
     with open(created_168[1], "wb") as handle:
         handle.truncate(first_size + second_size)
-    assert trellismx_files_present(root) is False
+    assert trellismx_files_present(root, expected_total_bytes=sidecar_bytes) is False
 
     # Restore positive size, then verify an extra unexpected sidecar file is rejected.
     with open(created_168[0], "wb") as handle:
         handle.truncate(first_size)
     with open(created_168[1], "wb") as handle:
         handle.truncate(second_size)
-    assert trellismx_files_present(root) is True
+    assert trellismx_files_present(root, expected_total_bytes=sidecar_bytes) is True
     extra = root / "sidecars" / "p8-layer-045-tp4-rank-0.safetensors"
     extra.write_bytes(b"extra")
-    assert trellismx_files_present(root) is False
+    assert trellismx_files_present(root, expected_total_bytes=sidecar_bytes) is False
 
 
 def test_remote_hub_v2_resolution_accounts_for_sidecar_bytes_without_local_sidecars(tmp_path, monkeypatch):
@@ -593,12 +594,11 @@ def test_v2_inspect_replacement_scales_expansion_bytes_only_by_sidecar_bytes(tmp
 
 
 def test_trellismx_allocation_rejects_unsupported_world_sizes():
-    """parse_trellismx_allocation restricts allocation world sizes to supported TP sizes (1, 2, 4)."""
+    """parse_trellismx_allocation restricts manifest allocation world sizes to native TP4 sidecars."""
     from hyperflare_recipes.components.trellismx_release import parse_trellismx_allocation
 
-    for valid in (1, 2, 4):
-        assert parse_trellismx_allocation({"allocation": {"3": valid}}) == {3: valid}
-    for invalid in (0, -1, 3, 5, 8, True):
+    assert parse_trellismx_allocation({"allocation": {"3": 4}}) == {3: 4}
+    for invalid in (0, -1, 1, 2, 3, 5, 8, True):
         with pytest.raises(ValueError, match="supported world sizes"):
             parse_trellismx_allocation({"allocation": {"3": invalid}})
 

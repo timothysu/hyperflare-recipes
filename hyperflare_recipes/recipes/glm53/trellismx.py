@@ -882,10 +882,6 @@ def _p8_serving_options(*, per_expert: bool):
     return p8_rt.GLM53_SERVING_OPTIONS
 
 
-def _options_dict(options) -> dict:
-    return options.as_dict() if hasattr(options, "as_dict") else asdict(options)
-
-
 def p8_settings(*, per_expert: bool = False) -> dict[str, dict]:
     """The P8 settings preparation records for uniform K4 or four-rate per-expert serving."""
     from b12x.moe.fused_moe.trellismx_p8_runtime import in_tree_p8_backend
@@ -893,7 +889,7 @@ def p8_settings(*, per_expert: bool = False) -> dict[str, dict]:
     backend = in_tree_p8_backend()
     opts = _p8_serving_options(per_expert=per_expert)
     return {"backend": {"package": backend.package, "identity": backend.identity, "upstream": backend.upstream},
-            "options": _options_dict(opts)}
+            "options": asdict(opts)}
 
 
 def p8_runtime(release: TrellisMxRelease, entry: TrellisMxSidecar, metadata: dict[str, str],
@@ -1003,7 +999,7 @@ def p8_attachments(weights) -> dict[str, list]:
                if isinstance(mlp, MoEWeights) and mlp.trellismx_release is not None]
     if not entries or any(entry is None or not entry.live for entry in entries):
         raise RuntimeError("a TrellisMX expert layer was prepared without a live P8 runtime attached")
-    options = {json.dumps(_options_dict(entry.options), sort_keys=True) for entry in entries}
+    options = {json.dumps(entry.options.as_dict(), sort_keys=True) for entry in entries}
     return {"identities": sorted({entry.identity for entry in entries}),
             "options": [json.loads(value) for value in sorted(options)]}
 
