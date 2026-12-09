@@ -345,7 +345,10 @@ def inspect_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint |
     manifest = read_overlay_manifest(metadata, TRELLISMX_PER_EXPERT_OVERLAY)
     if manifest is None:
         return None
-    validate_per_expert_trellismx_manifest(manifest)
+    try:
+        validate_per_expert_trellismx_manifest(manifest)
+    except ValueError as error:
+        raise UsageError(f"{metadata}: {error}") from error
     sidecar_bytes = int(manifest["total_sidecar_bytes"])
     if Path(replacement.repository).is_absolute() and not trellismx_files_present(
         metadata, expected_total_bytes=sidecar_bytes

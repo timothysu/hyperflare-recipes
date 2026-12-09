@@ -73,10 +73,7 @@ class PreparedGeneration:
     def __call__(self):
         self.forward()
 
-    def forward(self):
-        validation_input, present = self.batch.validate()
-        metadata = self.batch.begin(self.validation(validation_input), present)
-        hidden, logits, feedback, _ = self.decoder(metadata)
+    def _finish_step(self, metadata, hidden, logits):
         if hidden is not None:
             save_hidden(hidden, self.pool.last_hidden, metadata.recurrent.convolution_slots,
                         metadata.recurrent.convolution_slots >= 0)
@@ -85,4 +82,10 @@ class PreparedGeneration:
             self.completion.run(logits)
         else:
             self.completion.record_completion()
+
+    def forward(self):
+        validation_input, present = self.batch.validate()
+        metadata = self.batch.begin(self.validation(validation_input), present)
+        hidden, logits, feedback, _ = self.decoder(metadata)
+        self._finish_step(metadata, hidden, logits)
         return GenerationOutput(metadata, hidden, logits, feedback)

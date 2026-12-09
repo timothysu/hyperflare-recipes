@@ -472,6 +472,7 @@
     qualified path in docs/models/deepseek.md. Close once the advanced
     FlashInfer pin, matched TP4 SM120 export and serving runs, and SM121
     qualification pass.
+
 [ ] Run live GPU qualification for the uniform K4 TrellisMX overlay alias
     (`glm-5.3-flash-trellismx`,
     `brandonmusic/glm-5.3-flash-tr3-fp8@80cbe535eabbeddfbd567e376a09ac559bcbac75`,

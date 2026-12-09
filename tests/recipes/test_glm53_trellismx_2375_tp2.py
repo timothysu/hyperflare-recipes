@@ -593,6 +593,31 @@ def test_v2_inspect_replacement_scales_expansion_bytes_only_by_sidecar_bytes(tmp
     )
 
 
+def test_v2_inspect_replacement_wraps_manifest_validation_errors_as_usage_error(tmp_path):
+    """Malformed v2 manifest fields raise UsageError rather than raw ValueError during CLI resolution."""
+    from ignition.errors import UsageError
+    from ignition.registry import resolve as core_resolve
+
+    root = tmp_path / "v2-bad-manifest"
+    root.mkdir()
+    (root / "config.json").write_text(json.dumps({"architectures": ["Glm5NextForConditionalGeneration"]}))
+    (root / "model-00001-of-00001.safetensors").write_bytes(b"x" * 16)
+    (root / "model.safetensors.index.json").write_text(json.dumps({
+        "metadata": {"total_size": 19_339_524_984},
+        "weight_map": {"model.embed_tokens.weight": "model-00001-of-00001.safetensors"},
+    }))
+    (root / "trellismx-manifest.json").write_text(json.dumps({
+        "schema": PER_EXPERT_MANIFEST_SCHEMA,
+        "counts": {"k2": 100, "p25": 100, "k3": 50, "k4": 38},
+        "assignment_sha256": "a" * 64,
+        "scale_storage": "bogus",
+        "total_sidecar_bytes": 91_966_908_114,
+        "files": _per_expert_manifest_files(91_966_908_114),
+    }))
+    with pytest.raises(UsageError, match="scale_storage"):
+        core_resolve(str(root), recipes=recipes())
+
+
 def test_trellismx_allocation_rejects_unsupported_world_sizes():
     """parse_trellismx_allocation restricts manifest allocation world sizes to native TP4 sidecars."""
     from hyperflare_recipes.components.trellismx_release import parse_trellismx_allocation

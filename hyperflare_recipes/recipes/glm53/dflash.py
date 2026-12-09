@@ -193,16 +193,7 @@ class PreparedGlmContextAbsorption:
             query_start_loc=metadata.indexed.query_start_loc,
         )
         hidden, logits, auxiliary, _ = g.decoder(metadata, capture_metadata=capture)
-        if hidden is not None:
-            from ignition.components.state import save_hidden
-
-            save_hidden(hidden, g.pool.last_hidden, metadata.recurrent.convolution_slots,
-                        metadata.recurrent.convolution_slots >= 0)
-        g.batch.finish(metadata)
-        if g.sample:
-            g.completion.run(logits)
-        else:
-            g.completion.record_completion()
+        g._finish_step(metadata, hidden, logits)
         self.context(auxiliary, lengths, capture)
 
 

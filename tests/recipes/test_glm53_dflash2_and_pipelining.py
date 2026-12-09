@@ -1120,6 +1120,11 @@ def test_sparse_mla_in_scratch_bounds_guard_cpu(monkeypatch):
     assert _run_case(512, 1, 256, return_lse=False) == (None, None)
     assert _run_case(512, 0, 258, return_lse=True) == (None, None)
 
+    # Overlapping output and LSE byte spans inside scratch disable scratch aliasing.
+    assert _run_case(512, 0, 0, return_lse=True) == (None, None)
+    assert _run_case(512, 0, out_bytes - 4, return_lse=True) == (None, None)
+    assert _run_case(512, lse_bytes - 4, 0, return_lse=True) == (None, None)
+
     # Mismatched caps dimensions against output_layout or lse_layout disable scratch aliasing.
     assert _run_case(512, 0, 256, return_lse=False, caps_rows=rows - 1) == (None, None)
     assert _run_case(512, 0, 256, return_lse=False, caps_heads=heads + 1) == (None, None)

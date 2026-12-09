@@ -102,8 +102,11 @@ class PreparedSparseMLA:
 
     Recipes supply b12x geometry, paged storage, and device selection metadata.
     Plans use b12x's fixed native configuration and participate in session
-    preparation and scratch finalization. Output storage must outlive this call;
-    scratch can be overwritten by the next serialized operator.
+    preparation and scratch finalization. In bound mode, output storage must
+    outlive this call while shared arena scratch can be overwritten by the next
+    serialized operator. In functional mode, non-split plans whose output and
+    optional LSE spans fit disjointly and aligned inside the graph-local
+    scratch tensor return zero-copy views directly into that scratch tensor.
     """
 
     def __init__(self, query, cache, selected, cache_lengths, selected_lengths, output, *,
@@ -192,7 +195,11 @@ class PreparedSparseMLA:
                             lse_bytes = full_lse_shape[0] * full_lse_shape[1] * 4
                             if _fits_in_scratch(lse_off, lse_bytes, scratch_nbytes, 4):
                                 lse_view = (lse_off, lse_off + lse_bytes, full_lse_shape)
-                    if out_fits and (not self.return_lse or lse_view is not None):
+                    lse_disjoint = (
+                        lse_view is not None
+                        and (lse_view[1] <= out_off or out_off + out_bytes <= lse_view[0])
+                    )
+                    if out_fits and (not self.return_lse or lse_disjoint):
                         self._scratch_output_view = (out_off, out_off + out_bytes, full_out_shape, out_dtype)
                         self._scratch_lse_view = lse_view
         self.inputs = {key: value for key, value in self.inputs.items() if key in ("kv_cache", "attention_sink")}
