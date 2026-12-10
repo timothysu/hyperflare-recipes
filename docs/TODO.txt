@@ -468,7 +468,7 @@
     `router_and_gate` and opt-in `--speculative-method dflash2 --online-mxfp8
     --online-mxfp8-scope all` exported-core serving + `--reuse-weights` reload
     and KLD ablation are verified on GB10).
-    
+
 [ ] Qualify Inkling 2 DSpark FP8 E4M3 draft KV caches on Small TP4, SM103, and
     SM121, and measure live MTP mean accepted tokens per round against matched
     BF16-draft cores (Mini TP1 SM120 live export/serving was validated with
@@ -499,3 +499,20 @@
     classic MTP (`--speculative-method mtp`), `--prompt-logprobs`, and
     SM120/SM103 GPUs. Close when post-#211 SM121 serving and each remaining
     supported target pass exported-core qualification.
+
+[ ] Run live GPU qualification for the uniform K4 TrellisMX overlay alias
+    (`glm-5.3-flash-trellismx`,
+    `brandonmusic/glm-5.3-flash-tr3-fp8@80cbe535eabbeddfbd567e376a09ac559bcbac75`,
+    schema `trellismx.hf-overlay-release.v1`) via `qualify/glm53_trellismx.py`.
+    Live SM120 qualification has been executed only against the per-expert
+    2.375 bpw QEC overlay alias (`glm-5.3-flash-trellismx-2375-qec`). Close
+    when `qualify/glm53_trellismx.py` passes against the pinned uniform K4
+    release or the alias is removed.
+
+[ ] Consolidate TrellisMX overlay and sidecar-loading conventions across
+    `hyperflare_recipes/components/trellismx_release.py` (declarative
+    `CheckpointOverlay` used by `recipes/glm53/`) and
+    `hyperflare_recipes/recipes/deepseek41/trellismx.py` (recipe-local
+    guarded-import loader). Close once both recipes share a single overlay
+    manifest/validation contract and duplicate sidecar-parsing helpers are
+    removed.
