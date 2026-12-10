@@ -665,7 +665,7 @@ class DirectWeightLoader:
     @cached_property
     def quantization(self):
         config = json.loads((self.manifest.metadata_path / "config.json").read_text())
-        if "quantization_config" not in config:
+        if config.get("quantization_config") is None:
             return {}
         return quantized_layers(config)
 

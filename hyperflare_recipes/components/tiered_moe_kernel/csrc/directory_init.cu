@@ -686,6 +686,9 @@ __global__ void tiered_moe_init_varrate_kernel(
     int64_t bypass_cap = 0;
     if (!full_resident) {
         bypass_cap = max(static_cast<int64_t>(min_bypass), min_step_slots);
+        if (dev_pool_bytes >= (32ULL << 30)) {
+            bypass_cap = max(bypass_cap, static_cast<int64_t>(96));
+        }
         int64_t quarter_max = static_cast<int64_t>(dev_pool_bytes / (4ULL * static_cast<uint64_t>(max_slab)));
         if (bypass_cap > quarter_max) bypass_cap = max(min_step_slots, quarter_max);
         int64_t max_possible = static_cast<int64_t>(dev_pool_bytes / static_cast<uint64_t>(max_slab));
@@ -788,40 +791,28 @@ __global__ void tiered_moe_init_varrate_kernel(
         }
     }
 
-    // Assign contiguous VRAM slot IDs and exact 4 KiB-aligned byte offsets
-    int64_t v_slot_cur = 0;
-    uint64_t v_byte_cur = 0;
-    for (int l = 0; l < L; ++l) {
-        m_vram_base(dir_meta, l) = v_slot_cur;
-        int64_t l_tot = 0;
-        for (int r = 0; r < num_rates; ++r) {
-            int64_t cap = m_r_vram_cap(dir_meta, L, num_rates, l, r);
-            m_r_vram_base(dir_meta, L, num_rates, l, r) = v_slot_cur;
-            uint64_t sz = static_cast<uint64_t>(rate_bytes[r]);
-            for (int64_t k = 0; k < cap; ++k) {
-                vram_slot_byte_off[v_slot_cur + k] = static_cast<int64_t>(v_byte_cur);
-                v_byte_cur += sz;
-            }
-            v_slot_cur += cap;
-            l_tot += cap;
-        }
-        m_vram_cap(dir_meta, l) = l_tot;
-    }
-    const int64_t bypass_base = v_slot_cur;
-    for (int64_t b = 0; b < bypass_cap; ++b) {
-        vram_slot_byte_off[bypass_base + b] = static_cast<int64_t>(v_byte_cur);
-        v_byte_cur += static_cast<uint64_t>(max_slab);
-    }
-    const int64_t total_vram = bypass_base + bypass_cap;
-
     // 2. Partition HOST_POOL (RAM) into exact per-(layer, rate) sub-pools
     int64_t total_ram_slots = 0;
     uint64_t ram_used_bytes = 0;
+    const uint64_t rem_bytes_for_disjoint = (total_model_bytes > vram_used_bytes) ? (total_model_bytes - vram_used_bytes) : 0ULL;
+    const int64_t rem_experts_for_disjoint = total_exp - total_persist_vram_slots;
+    // Exclusive disjoint_full tiering: when HOST_POOL cannot hold the full model alone, but
+    // DEVICE_POOL + HOST_POOL together hold 100% of experts exclusively, place every non-VRAM
+    // expert in HOST_POOL and reserve 1 clean VRAM slot + 1 spare RAM slot per split (layer, rate)
+    // bucket for lossless full-duplex DEV_TO_HOST swaps with zero steady-state NVMe reads.
+    const bool disjoint_full = (
+        !full_resident
+        && host_pool_bytes > 0
+        && host_pool_bytes < total_model_bytes
+        && host_pool_bytes >= rem_bytes_for_disjoint
+        && rem_experts_for_disjoint <= max_ram_slots
+    );
     const bool ram_inclusive = (
         !full_resident
+        && !disjoint_full
         && host_pool_bytes >= vram_used_bytes
         && host_pool_bytes > 0
-        && max_ram_slots >= bypass_base
+        && max_ram_slots >= total_persist_vram_slots
     );
     if (!full_resident && host_pool_bytes > 0) {
         if (host_pool_bytes >= total_model_bytes && total_exp <= max_ram_slots) {
@@ -834,6 +825,61 @@ __global__ void tiered_moe_init_varrate_kernel(
                     m_r_ram_cap(dir_meta, L, num_rates, l, r) += 1;
                     total_ram_slots += 1;
                     ram_used_bytes += static_cast<uint64_t>(rate_bytes[r]);
+                }
+            }
+        } else if (disjoint_full) {
+            // Place 100% of non-VRAM experts into HOST_POOL exclusively.
+            for (int l = 0; l < L; ++l) {
+                for (int e = 0; e < E; ++e) {
+                    int idx = l * E + e;
+                    if ((admit_score[idx] & 2) != 0) continue;
+                    int r = expert_rate_all[idx];
+                    admit_score[idx] |= 1;
+                    m_r_ram_cap(dir_meta, L, num_rates, l, r) += 1;
+                    total_ram_slots += 1;
+                    ram_used_bytes += static_cast<uint64_t>(rate_bytes[r]);
+                }
+            }
+            // Reserve 1 clean FREE VRAM slot + 1 spare FREE RAM slot for every split (layer, rate)
+            // bucket so dynamic same-rate swaps can demote LRU VRAM victims via DEV_TO_HOST
+            // without ever overwriting an occupied RAM-only expert.
+            for (int l = 0; l < L; ++l) {
+                for (int r = 0; r < num_rates; ++r) {
+                    int64_t vcap_lr = m_r_vram_cap(dir_meta, L, num_rates, l, r);
+                    int64_t rcap_lr = m_r_ram_cap(dir_meta, L, num_rates, l, r);
+                    if (vcap_lr <= 0 || rcap_lr <= 0) continue;
+                    uint64_t sz = static_cast<uint64_t>(rate_bytes[r]);
+                    if (vram_used_bytes + sz <= persist_vram_bytes
+                        && total_persist_vram_slots < persist_slot_limit
+                        && ram_used_bytes + sz <= host_pool_bytes
+                        && total_ram_slots < max_ram_slots) {
+                        m_r_vram_cap(dir_meta, L, num_rates, l, r) += 1;
+                        total_persist_vram_slots += 1;
+                        vram_used_bytes += sz;
+                        m_r_ram_cap(dir_meta, L, num_rates, l, r) += 1;
+                        total_ram_slots += 1;
+                        ram_used_bytes += sz;
+                    } else if (vcap_lr >= 2
+                        && ram_used_bytes + 2 * sz <= host_pool_bytes
+                        && total_ram_slots + 2 <= max_ram_slots) {
+                        int demote_idx = -1;
+                        for (int i = E - 1; i >= 0; --i) {
+                            int e = priority_order[l * E + i];
+                            int idx = l * E + e;
+                            if ((admit_score[idx] & 2) != 0 && expert_rate_all[idx] == r) {
+                                demote_idx = idx;
+                                break;
+                            }
+                        }
+                        if (demote_idx >= 0) {
+                            // Demote lowest-priority VRAM expert of this bucket to RAM so its
+                            // existing VRAM slot becomes the 1 clean FREE VRAM swap slot.
+                            admit_score[demote_idx] = (admit_score[demote_idx] & ~2) | 1;
+                            m_r_ram_cap(dir_meta, L, num_rates, l, r) += 2;
+                            total_ram_slots += 2;
+                            ram_used_bytes += 2 * sz;
+                        }
+                    }
                 }
             }
         } else if (ram_inclusive) {
@@ -929,6 +975,32 @@ __global__ void tiered_moe_init_varrate_kernel(
         }
     }
 
+    // Assign contiguous VRAM and RAM slot IDs and exact 4 KiB-aligned byte offsets
+    int64_t v_slot_cur = 0;
+    uint64_t v_byte_cur = 0;
+    for (int l = 0; l < L; ++l) {
+        m_vram_base(dir_meta, l) = v_slot_cur;
+        int64_t l_tot = 0;
+        for (int r = 0; r < num_rates; ++r) {
+            int64_t cap = m_r_vram_cap(dir_meta, L, num_rates, l, r);
+            m_r_vram_base(dir_meta, L, num_rates, l, r) = v_slot_cur;
+            uint64_t sz = static_cast<uint64_t>(rate_bytes[r]);
+            for (int64_t k = 0; k < cap; ++k) {
+                vram_slot_byte_off[v_slot_cur + k] = static_cast<int64_t>(v_byte_cur);
+                v_byte_cur += sz;
+            }
+            v_slot_cur += cap;
+            l_tot += cap;
+        }
+        m_vram_cap(dir_meta, l) = l_tot;
+    }
+    const int64_t bypass_base = v_slot_cur;
+    for (int64_t b = 0; b < bypass_cap; ++b) {
+        vram_slot_byte_off[bypass_base + b] = static_cast<int64_t>(v_byte_cur);
+        v_byte_cur += static_cast<uint64_t>(max_slab);
+    }
+    const int64_t total_vram = bypass_base + bypass_cap;
+
     int64_t r_slot_cur = 0;
     uint64_t r_byte_cur = 0;
     for (int l = 0; l < L; ++l) {
@@ -967,6 +1039,7 @@ __global__ void tiered_moe_init_varrate_kernel(
     dir_meta[13] = 0;
     dir_meta[14] = 0;
     dir_meta[15] = 0;
+    m_varrate_flags(dir_meta, L, num_rates) = disjoint_full ? VARRATE_FLAG_DISJOINT_FULL : 0;
 
     for (int64_t s = 0; s < total_vram; ++s) {
         vram_owner[s] = -1;

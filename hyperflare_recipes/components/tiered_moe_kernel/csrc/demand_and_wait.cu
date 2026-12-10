@@ -412,7 +412,10 @@ __global__ void tiered_moe_demand_and_remap_kernel(
     const int64_t vbase = s_vbase;
     const int64_t rbase = s_rbase;
     const bool is_varrate_pool = (vram_slot_byte_off != nullptr);
-    const bool exclusive_ram = (!is_varrate_pool) && is_exclusive_ram_layer(vcap, rcap, E);
+    const int L_meta = static_cast<int>(dir_meta[0]);
+    const bool var_rate = (num_rates > 1 && expert_rate_all != nullptr && rate_bytes != nullptr && is_varrate_pool);
+    const bool disjoint_full = var_rate && is_varrate_disjoint_full(dir_meta, L_meta, num_rates);
+    const bool exclusive_ram = disjoint_full || ((!is_varrate_pool) && is_exclusive_ram_layer(vcap, rcap, E));
 
     for (int i = tid; i < vcap; i += 256) {
         int32_t s = static_cast<int32_t>(vbase + i);
@@ -480,19 +483,16 @@ __global__ void tiered_moe_demand_and_remap_kernel(
     }
     __syncthreads();
 
-    const int L_meta = static_cast<int>(dir_meta[0]);
     const int64_t slab_bytes = dir_meta[2];
     const uint64_t epoch = static_cast<uint64_t>(dir_meta[10]);
     const int64_t bypass_base = dir_meta[5];
     const int64_t bypass_cap = dir_meta[6];
     const uint64_t ring_cap = s_ring_cap;
-    const bool var_rate = (num_rates > 1 && expert_rate_all != nullptr && rate_bytes != nullptr && is_varrate_pool);
 
     for (int m = 0; m < M; ++m) {
         const int u = s_miss_u[m];
         const int e = s_active_e[u];
         const int idx = layer * E + e;
-        const bool use_excl_d2h = (exclusive_ram && vcap >= 8 && tile_start < 0);
         const int erate = var_rate ? expert_rate_all[idx] : 0;
         const int64_t vr_base = var_rate ? m_r_vram_base(dir_meta, L_meta, num_rates, layer, erate) : vbase;
         const int vr_cap = var_rate ? static_cast<int>(min(m_r_vram_cap(dir_meta, L_meta, num_rates, layer, erate), static_cast<int64_t>(SMEM_CAP))) : vcap;
@@ -500,6 +500,7 @@ __global__ void tiered_moe_demand_and_remap_kernel(
         const int64_t rr_base = var_rate ? m_r_ram_base(dir_meta, L_meta, num_rates, layer, erate) : rbase;
         const int rr_cap = var_rate ? static_cast<int>(min(m_r_ram_cap(dir_meta, L_meta, num_rates, layer, erate), static_cast<int64_t>(SMEM_CAP))) : rcap;
         const int rr_off = static_cast<int>(rr_base - rbase);
+        const bool use_excl_d2h = exclusive_ram && (disjoint_full ? (vr_cap >= 2 && rr_cap > 0) : (vcap >= 8)) && tile_start < 0;
 
         if (tid == 0) {
             if (ram_slot[idx] < 0 && ram_inflight_slot[idx] >= 0) {
@@ -558,12 +559,13 @@ __global__ void tiered_moe_demand_and_remap_kernel(
 
             if (use_excl_d2h) {
                 if (rslot_cur >= 0 && best_vi >= 0 && best_vv == 0ULL && vic_vi >= 0 && best_ri >= 0
+                    && (!disjoint_full || best_rv == 0ULL)
                     && vram_owner[vr_base + vic_vi] >= 0) {
                     dst_vram = static_cast<int32_t>(vr_base + best_vi);
                     dst_vi = vr_off + best_vi;
                     do_excl_d2h_demote = true;
                 }
-            } else {
+            } else if (!disjoint_full) {
                 const bool want_promote = (vr_cap > 0) && (tile_start < 0) && (
                     (bypass_cap == 0) || (admit_score[idx] >= ADMIT_THRESHOLD)
                 );
@@ -632,12 +634,12 @@ __global__ void tiered_moe_demand_and_remap_kernel(
                     }
                 }
             }
-            if (dst_vram < 0 && best_vi >= 0) {
+            if (dst_vram < 0 && !disjoint_full && best_vi >= 0) {
                 dst_vram = static_cast<int32_t>(vr_base + best_vi);
                 dst_vi = vr_off + best_vi;
                 is_bypass = false;
             }
-            if (dst_vram < 0 && vr_cap > 0) {
+            if (dst_vram < 0 && !disjoint_full && vr_cap > 0) {
                 for (int i = 0; i < vr_cap; ++i) {
                     int32_t s = static_cast<int32_t>(vr_base + i);
                     if (vram_pin_step[s] == step_clock) continue;
@@ -705,7 +707,7 @@ __global__ void tiered_moe_demand_and_remap_kernel(
                         ram_slot_format, vram_slot_needs_unpack, cslot, cookie, n_cmds,
                         vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes);
                 } else {
-                    if (best_ri >= 0 && tile_start < 0 && (!exclusive_ram || is_bypass)) {
+                    if (best_ri >= 0 && tile_start < 0 && !disjoint_full && (!exclusive_ram || is_bypass)) {
                         new_rslot = static_cast<int32_t>(rr_base + best_ri);
                     }
                     submitted = submit_expert_disk_to_dev(

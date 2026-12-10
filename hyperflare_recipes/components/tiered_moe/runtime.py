@@ -267,15 +267,16 @@ class TieredMoeRuntime:
 
         # 2. Persistent completion slots, slot-ownership tracker, directory metadata, and startup status buffer.
         self.num_rates = len(self.layout.rate_bytes) if self.is_trellis_p8 else 1
-        dir_meta_len = 16 + 4 * L * (1 + self.num_rates) if self.is_trellis_p8 else (16 + 4 * L)
+        dir_meta_len = 16 + 4 * L * (1 + self.num_rates) + 1 if self.is_trellis_p8 else (16 + 4 * L)
         self.device_completions = persistent_zeros((config.completion_slots,), dtype=torch.int64, device=self.device)
         self.comp_slot_expected = persistent_zeros((config.completion_slots,), dtype=torch.int64, device=self.device)
         self.dir_meta = persistent_zeros((dir_meta_len,), dtype=torch.int64, device=self.device)
         self.init_status = persistent_zeros((1,), dtype=torch.int32, device=self.device)
 
         # 3. Persistent 3-tier directory state (~10 MiB total across L * E experts and max_slots).
-        self.max_vram_slots = total_experts
-        self.max_ram_slots = total_experts
+        # Reserve +L*num_rates slot entries in variable-rate mode for per-(layer, rate) clean/spare swap slots.
+        self.max_vram_slots = total_experts + (L * self.num_rates if self.is_trellis_p8 else 0)
+        self.max_ram_slots = total_experts + (L * self.num_rates if self.is_trellis_p8 else 0)
         self.vram_slot = persistent_copy(torch.full((total_experts,), -1, dtype=torch.int32, device=self.device))
         self.ram_slot = persistent_copy(torch.full((total_experts,), -1, dtype=torch.int32, device=self.device))
         self.inflight_slot = persistent_copy(torch.full((total_experts,), -1, dtype=torch.int32, device=self.device))

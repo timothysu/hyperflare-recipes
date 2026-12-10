@@ -1004,11 +1004,295 @@ def p8_attachments(weights) -> dict[str, list]:
             "options": [json.loads(value) for value in sorted(options)]}
 
 
+_TP1_REPLICATED_TENSORS = (
+    "gate_up_suh_fp16",
+    "down_svh_fp16",
+    "coupled_sign_draw_u8",
+    "expert_rate_u8",
+    "expert_slot_u16",
+)
+
+
+def resolve_sidecar_dir(snapshot: str | Path | None = None) -> Path | None:
+    """Return the snapshot's TrellisMX TP4 or pre-merged TP1 sidecar directory when present."""
+    if snapshot is None:
+        return None
+    cand = Path(snapshot).expanduser().resolve() / "sidecars"
+    if cand.is_dir() and (
+        (cand / "p8-layer-003-tp4-rank-0.safetensors").is_file()
+        or (cand / "tp1-scales-layer-003.safetensors").is_file()
+    ):
+        return cand
+    return None
+
+
+def sidecar_manifest_sha256(sidecar_dir: Path) -> str:
+    """Return a deterministic SHA-256 fingerprint over the TrellisMX manifest or sidecars."""
+    sidecar_dir = Path(sidecar_dir)
+    manifest = sidecar_dir.parent / MANIFEST_NAME
+    if manifest.is_file():
+        return hashlib.sha256(manifest.read_bytes()).hexdigest()
+    h = hashlib.sha256()
+    paths = sorted(sidecar_dir.glob("p8-layer-*-tp4-rank-*.safetensors"))
+    if not paths:
+        paths = sorted(sidecar_dir.glob("tp1-scales-layer-*.safetensors"))
+    if not paths:
+        raise FileNotFoundError(f"No GLM-5.3 TrellisMX P8 sidecars found in {sidecar_dir}")
+    for p in paths:
+        st = p.stat()
+        h.update(f"{p.name}:{st.st_size}\n".encode())
+    return h.hexdigest()
+
+
+def encode_row_base_csf_plane(
+    plane: "torch.Tensor",
+) -> tuple["torch.Tensor", "torch.Tensor", "torch.Tensor", "torch.Tensor"]:
+    """Losslessly encode a UE8M0 scale plane to ``ue8m0-row-base-offset1-u32-exceptions.v1``."""
+    import torch
+
+    if plane.dtype != torch.uint8 or plane.ndim < 2:
+        raise ValueError(f"row-base CSF encoding expects >=2D uint8 tensor; got {plane.dtype} {tuple(plane.shape)}")
+    cols = int(plane.shape[-1])
+    rows = plane.numel() // cols
+    mat = plane.detach().cpu().reshape(rows, cols).contiguous()
+    mode_val = torch.mode(mat, dim=1).values.to(torch.int16)
+    m16 = mat.to(torch.int16)
+    c_hi = ((m16 == mode_val[:, None]) | (m16 == mode_val[:, None] + 1)).sum(dim=1)
+    b_lo = torch.clamp(mode_val - 1, min=0)
+    c_lo = ((m16 == b_lo[:, None]) | (m16 == b_lo[:, None] + 1)).sum(dim=1)
+    row_base = torch.where(c_lo > c_hi, b_lo, mode_val).to(torch.uint8).contiguous()
+    diff = m16 - row_base.to(torch.int16).unsqueeze(1)
+    is_exc = (diff != 0) & (diff != 1)
+    bits = (diff == 1).to(torch.uint8)
+    packed_cols = (cols + 7) // 8
+    pad = packed_cols * 8 - cols
+    if pad:
+        bits = torch.nn.functional.pad(bits, (0, pad))
+    shifts = torch.arange(8, dtype=torch.uint8)
+    bitplane = (bits.reshape(rows, packed_cols, 8) << shifts).sum(dim=-1, dtype=torch.uint8).contiguous()
+    flat_exc_idx = torch.nonzero(is_exc.reshape(-1), as_tuple=False).squeeze(-1)
+    exceptions = mat.reshape(-1)[flat_exc_idx].contiguous()
+    exc_index = flat_exc_idx.to(torch.uint32).contiguous()
+    return row_base, bitplane, exceptions, exc_index
+
+
+def glm53_inline_csf_options():
+    """Return SM120 P8 serving options with inline-CSF block scales for GLM-5.3 Flash."""
+    import dataclasses
+    from b12x.moe._shared.p8.options import GLM53_PER_EXPERT_SERVING_OPTIONS
+
+    return dataclasses.replace(
+        GLM53_PER_EXPERT_SERVING_OPTIONS,
+        csf_inline_scales=True,
+    )
+
+
+def _merge_tp2_pair_to_tp1(
+    tensors_0: dict[str, "torch.Tensor"],
+    meta_0: dict[str, str],
+    tensors_1: dict[str, "torch.Tensor"],
+    meta_1: dict[str, str],
+    *,
+    layer: int,
+    include_trellis: bool = True,
+) -> tuple[dict[str, "torch.Tensor"], dict[str, str]]:
+    """Losslessly merge two TP2 rank payloads (ranks 0 and 1) into a single TP1 payload."""
+    import torch
+    from b12x.moe._shared.p8.rates import (
+        CSF_ROW_BASE_ENCODING,
+        RATE_CODE,
+        RATE_TILE_U32,
+        normalize_rate_set,
+    )
+
+    for name in _TP1_REPLICATED_TENSORS:
+        in_0 = name in tensors_0
+        in_1 = name in tensors_1
+        if in_0 != in_1:
+            raise RuntimeError(f"TP2->TP1 merge disagrees on presence of {name!r} at layer {layer}")
+        if not in_0:
+            continue
+        t0 = tensors_0[name].detach().cpu().contiguous()
+        t1 = tensors_1[name].detach().cpu().contiguous()
+        if t0.dtype != t1.dtype or t0.shape != t1.shape or not torch.equal(t0, t1):
+            raise RuntimeError(f"replicated tensor {name!r} is not byte-identical across TP2 pair at layer {layer}")
+
+    gate_up_suh = tensors_0["gate_up_suh_fp16"].detach().cpu().contiguous()
+    down_svh = tensors_0["down_svh_fp16"].detach().cpu().contiguous()
+    hidden = int(gate_up_suh.shape[0])
+
+    inter_0 = tensors_0["intermediate_scales_fp16"].detach().cpu().contiguous()
+    inter_1 = tensors_1["intermediate_scales_fp16"].detach().cpu().contiguous()
+    experts = int(inter_0.shape[0])
+    local_tp2 = int(inter_0.shape[1]) // 3
+    local_tp1 = 2 * local_tp2
+
+    merged_intermediate = (
+        torch.cat(
+            (
+                inter_0.reshape(experts, 3, local_tp2),
+                inter_1.reshape(experts, 3, local_tp2),
+            ),
+            dim=2,
+        )
+        .reshape(experts, 3 * local_tp1)
+        .contiguous()
+    )
+
+    w13_s0 = tensors_0["w13_scale_ue8m0"].detach().cpu().contiguous()
+    w13_s1 = tensors_1["w13_scale_ue8m0"].detach().cpu().contiguous()
+    merged_w13_scale = (
+        torch.cat(
+            (
+                w13_s0.reshape(experts, 2, local_tp2, hidden // 32),
+                w13_s1.reshape(experts, 2, local_tp2, hidden // 32),
+            ),
+            dim=2,
+        )
+        .reshape(experts, 2 * local_tp1, hidden // 32)
+        .contiguous()
+    )
+    w2_s0 = tensors_0["w2_scale_ue8m0"].detach().cpu().contiguous()
+    w2_s1 = tensors_1["w2_scale_ue8m0"].detach().cpu().contiguous()
+    merged_w2_scale = torch.cat((w2_s0, w2_s1), dim=2).contiguous()
+
+    expert_rate_u8 = tensors_0["expert_rate_u8"].detach().cpu().contiguous()
+    expert_slot_u16 = tensors_0["expert_slot_u16"].detach().cpu().contiguous()
+
+    w13_rb, w13_bp, w13_exc, w13_eidx = encode_row_base_csf_plane(merged_w13_scale)
+    w2_rb, w2_bp, w2_exc, w2_eidx = encode_row_base_csf_plane(merged_w2_scale)
+
+    merged_tensors: dict[str, torch.Tensor] = {
+        "gate_up_suh_fp16": gate_up_suh,
+        "intermediate_scales_fp16": merged_intermediate,
+        "down_svh_fp16": down_svh,
+        "w13_scale_csf_base": w13_rb,
+        "w13_scale_csf_bitplane": w13_bp,
+        "w13_scale_csf_exceptions": w13_exc,
+        "w13_scale_csf_exc_index": w13_eidx,
+        "w2_scale_csf_base": w2_rb,
+        "w2_scale_csf_bitplane": w2_bp,
+        "w2_scale_csf_exceptions": w2_exc,
+        "w2_scale_csf_exc_index": w2_eidx,
+        "expert_rate_u8": expert_rate_u8,
+        "expert_slot_u16": expert_slot_u16,
+    }
+    if "coupled_sign_draw_u8" in tensors_0:
+        merged_tensors["coupled_sign_draw_u8"] = (
+            tensors_0["coupled_sign_draw_u8"].detach().cpu().contiguous()
+        )
+
+    if include_trellis:
+        rate_set = normalize_rate_set(meta_0.get("rate_set", ""))
+        hidden_tiles = hidden // 16
+        local_tiles_tp2 = local_tp2 // 16
+        for rate in rate_set:
+            count = int((expert_rate_u8 == RATE_CODE[rate]).sum().item())
+            if count == 0:
+                continue
+            w13_key = f"w13_trellis_{rate}"
+            w2_key = f"w2_trellis_{rate}"
+            words = 2 * RATE_TILE_U32[rate]
+            expected_w13 = (2, count, hidden_tiles, local_tiles_tp2, words)
+            expected_w2 = (count, local_tiles_tp2, hidden_tiles, words)
+            w13_0 = tensors_0[w13_key].detach().cpu().contiguous()
+            w13_1 = tensors_1[w13_key].detach().cpu().contiguous()
+            w2_0 = tensors_0[w2_key].detach().cpu().contiguous()
+            w2_1 = tensors_1[w2_key].detach().cpu().contiguous()
+            for label, tensor, exp_shape in (
+                (f"{w13_key}[tp2_0]", w13_0, expected_w13),
+                (f"{w13_key}[tp2_1]", w13_1, expected_w13),
+                (f"{w2_key}[tp2_0]", w2_0, expected_w2),
+                (f"{w2_key}[tp2_1]", w2_1, expected_w2),
+            ):
+                if tensor.dtype != torch.int16 or tuple(tensor.shape) != exp_shape:
+                    raise RuntimeError(
+                        f"unexpected {label} at layer {layer}: {tensor.dtype} {tuple(tensor.shape)}, "
+                        f"expected int16 {exp_shape}"
+                    )
+            merged_tensors[w13_key] = torch.cat((w13_0, w13_1), dim=3).contiguous()
+            merged_tensors[w2_key] = torch.cat((w2_0, w2_1), dim=1).contiguous()
+
+    merged_meta = {k: v for k, v in meta_0.items() if not k.startswith("sha256_")}
+    merged_meta["tp_size"] = "1"
+    merged_meta["world_size"] = "1"
+    merged_meta["rank"] = "0"
+    merged_meta["local_intermediate_size"] = str(local_tp1)
+    merged_meta["scale_storage"] = "csf"
+    merged_meta["csf_encoding"] = CSF_ROW_BASE_ENCODING
+    if "weight_payload_bits" in meta_0:
+        merged_meta["weight_payload_bits"] = str(int(meta_0["weight_payload_bits"]) * 2)
+
+    return merged_tensors, merged_meta
+
+
+def merge_tp4_sidecars_to_tp1(
+    sidecar_dir: Path,
+    *,
+    layer: int,
+    verify_input_sha256: bool = True,
+    include_trellis: bool = True,
+) -> tuple[dict[str, "torch.Tensor"], dict[str, str]]:
+    """Load and losslessly merge all 4 GLM-5.3 TP4 P8 sidecar ranks (or pre-merged TP1 scales) into TP1."""
+    from safetensors import safe_open
+    from b12x.moe._shared.p8.tp2_merge import merge_tp4_pair_tensors
+
+    sidecar_dir = Path(sidecar_dir)
+    paths = [sidecar_dir / f"p8-layer-{layer:03d}-tp4-rank-{r}.safetensors" for r in range(4)]
+    premerged_scales = sidecar_dir / f"tp1-scales-layer-{layer:03d}.safetensors"
+    if not paths[0].is_file() and premerged_scales.is_file():
+        with safe_open(str(premerged_scales), framework="pt", device="cpu") as f:
+            meta = dict(f.metadata() or {})
+            tensors = {k: f.get_tensor(k) for k in f.keys()}
+        return tensors, meta
+    for p in paths:
+        if not p.is_file():
+            raise FileNotFoundError(f"Missing GLM-5.3 TrellisMX TP4 sidecar: {p}")
+
+    def _load_pair(rank_a: int, rank_b: int, tp2_rank: int):
+        with (
+            safe_open(str(paths[rank_a]), framework="pt", device="cpu") as fa,
+            safe_open(str(paths[rank_b]), framework="pt", device="cpu") as fb,
+        ):
+            meta_a = dict(fa.metadata() or {})
+            meta_b = dict(fb.metadata() or {})
+            tensors_a = {k: fa.get_tensor(k) for k in fa.keys()}
+            tensors_b = {k: fb.get_tensor(k) for k in fb.keys()}
+        return merge_tp4_pair_tensors(
+            tensors_a,
+            meta_a,
+            tensors_b,
+            meta_b,
+            layer=layer,
+            tp2_rank=tp2_rank,
+            verify_input_sha256=verify_input_sha256,
+        )
+
+    tp2_0, meta_0 = _load_pair(0, 1, 0)
+    if not include_trellis:
+        tp2_0 = {k: v for k, v in tp2_0.items() if not k.startswith(("w13_trellis_", "w2_trellis_"))}
+    tp2_1, meta_1 = _load_pair(2, 3, 1)
+    if not include_trellis:
+        tp2_1 = {k: v for k, v in tp2_1.items() if not k.startswith(("w13_trellis_", "w2_trellis_"))}
+
+    merged_tensors, merged_meta = _merge_tp2_pair_to_tp1(
+        tp2_0,
+        meta_0,
+        tp2_1,
+        meta_1,
+        layer=layer,
+        include_trellis=include_trellis,
+    )
+    del tp2_0, tp2_1
+    return merged_tensors, merged_meta
+
+
 __all__ = [
     "BITS", "CHECKPOINT_ID", "FIRST_ROUTED_LAYER", "GLOBAL_INTERMEDIATE", "HIDDEN_SIZE", "MANIFEST_NAME",
     "MANIFEST_SCHEMA", "MTP_LAYER", "NUM_EXPERTS", "SIDECAR_SCHEMA",
     "SWIGLU_LIMIT", "TOP_K", "TrellisMxRelease", "TrellisMxSidecar", "WORLD_SIZE", "agree_on_release", "attach_p8",
-    "attach_p8_runtime", "expected_tensor_shapes", "is_trellismx_overlay",
-    "load_trellis_experts", "p8_attachments", "p8_runtime", "p8_settings", "prepare_trellismx_experts",
-    "sidecar_header", "validate_sidecar_metadata", "validate_sidecar_tensors",
+    "attach_p8_runtime", "encode_row_base_csf_plane", "expected_tensor_shapes", "glm53_inline_csf_options",
+    "is_trellismx_overlay", "load_trellis_experts", "merge_tp4_sidecars_to_tp1", "p8_attachments",
+    "p8_runtime", "p8_settings", "prepare_trellismx_experts", "resolve_sidecar_dir", "sidecar_header",
+    "sidecar_manifest_sha256", "validate_sidecar_metadata", "validate_sidecar_tensors",
 ]

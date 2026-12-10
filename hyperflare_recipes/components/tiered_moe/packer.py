@@ -2541,6 +2541,7 @@ class TieredExpertExtentPacker:
         device: torch.device,
         manifest_sha256: str,
         options: Any = None,
+        sidecar_layer: int | None = None,
     ) -> OffloadedTrellisLayer:
         """Stream variable-rate TrellisMX bitstreams to rate-grouped 4 KiB segments and persist CSF scales.
 
@@ -2733,7 +2734,7 @@ class TieredExpertExtentPacker:
         with layer_transient_scope():
             p8_rt = P8NativeTPMoE(
                 P8TensorSource(scale_tensors, metadata),
-                layer=layer_idx,
+                layer=layer_idx if sidecar_layer is None else int(sidecar_layer),
                 tp_rank=self.config.rank,
                 world_size=self.config.world_size,
                 device=device,

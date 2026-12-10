@@ -324,6 +324,7 @@ constexpr int META_HEADER = 16;
 constexpr int ADMIT_THRESHOLD = 2;
 constexpr int ADMIT_MAX_FREQ = 16;
 constexpr int MAX_RATES = 8;
+constexpr int64_t VARRATE_FLAG_DISJOINT_FULL = 1;
 
 // Bounded frequency-shielded LRU score for resident VRAM victim selection:
 // - Empty slot (`own < 0`) -> 0 (always picked first, preserving Exclusive 2Q clean_ring).
@@ -360,6 +361,12 @@ __device__ __forceinline__ int64_t& m_r_ram_base(int64_t* m, int L, int R, int l
 }
 __device__ __forceinline__ int64_t& m_r_ram_cap(int64_t* m, int L, int R, int l, int r) {
     return m[META_HEADER + 4 * L + 4 * (l * R + r) + 3];
+}
+__device__ __forceinline__ int64_t& m_varrate_flags(int64_t* m, int L, int R) {
+    return m[META_HEADER + 4 * L + 4 * L * R];
+}
+__device__ __forceinline__ bool is_varrate_disjoint_full(const int64_t* m, int L, int R) {
+    return (m[META_HEADER + 4 * L + 4 * L * R] & VARRATE_FLAG_DISJOINT_FULL) != 0;
 }
 __device__ __forceinline__ uint64_t slot_byte_off(int32_t s, int64_t slab_bytes, const int64_t* slot_offs) {
     return (slot_offs != nullptr)

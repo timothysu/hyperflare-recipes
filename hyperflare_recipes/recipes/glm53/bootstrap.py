@@ -4,6 +4,7 @@
 
 """Prepare a GLM tensor-parallel rank before native serving takes ownership."""
 
+import contextlib
 import hashlib
 import json
 import os
@@ -381,9 +382,14 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
     with phase(progress, "Inspect checkpoint"):
         # A TrellisMX release is a routed-expert overlay: the checkpoint argument is the
         # release root, whose carrier holds every tensor the sidecars do not replace.
-        from .trellismx import is_trellismx_overlay
+        from .trellismx import is_trellismx_overlay, resolve_sidecar_dir, sidecar_manifest_sha256
 
-        release = is_trellismx_overlay(snapshot)
+        tiered_sidecar_dir = (
+            resolve_sidecar_dir(snapshot)
+            if config.tiered_moe_offload.enabled and shard.world_size == 1
+            else None
+        )
+        release = None if tiered_sidecar_dir is not None else is_trellismx_overlay(snapshot)
         assets_root = snapshot if release is None else release.carrier_root
         manifest = inspect_indexed_checkpoint(assets_root)
     # Only a rank that exports a server section needs the template: rank zero, or every rank when all
@@ -400,6 +406,11 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
     agree_on_release(release, group)
     has_mtp = config.mtp and config.speculative_method == "mtp"
     has_dflash = config.mtp and config.speculative_method == "dflash2"
+    if tiered_sidecar_dir is not None and has_mtp:
+        raise ValueError(
+            "GLM-5.3 TrellisMX per-expert sidecars omit Layer-45 MTP experts; "
+            "prepare with --no-mtp or --speculative-method dflash2"
+        )
     p8_config = None
     if release is not None:
         if has_mtp:
@@ -433,7 +444,7 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
         kernel_cache=config.kernel_cache,
         manifest=manifest,
         group=group,
-        s_active_decode=64, s_active_prefill=64,
+        s_active_decode=96, s_active_prefill=96,
         is_sigmoid_router=True, k_dma=1, k_nvme=4,
         rank=shard.rank, world_size=shard.world_size,
     )
@@ -621,6 +632,8 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
         if release is not None:
             # The routed experts' bytes live in the release's sidecars, not in the carrier's shards.
             tuning_payload["trellismx_manifest_sha256"] = release.manifest_sha256
+        elif tiered_sidecar_dir is not None:
+            tuning_payload["trellismx_manifest_sha256"] = sidecar_manifest_sha256(tiered_sidecar_dir)
         if config.online_mxfp8:
             tuning_payload["online_mxfp8"] = True
         if has_dflash:
@@ -869,7 +882,12 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
         speculation.release_examples()
     torch.cuda.empty_cache()
     memory(f"after graph catalog (operator scratch {arena.nbytes >> 20} MiB)")
-    transient_tune = transient_storage_context(core_storage)
+    # b12x retains a 32 MiB workspace buffer during session.tune() (cuBLAS / attention).
+    transient_tune = (
+        contextlib.nullcontext()
+        if core_storage is None
+        else core_storage.transient(allow_pinned=True)
+    )
     with phase(progress, "Prepare and tune kernels") as stage, transient_tune:
         tuning = session.tune(show_progress=progress is not None and rank == 0, console=stage.console)
     torch.cuda.empty_cache()
