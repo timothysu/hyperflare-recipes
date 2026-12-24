@@ -33,6 +33,7 @@ from hyperflare_recipes.components.linear import (
     pack_persistent_flags,
 )
 from hyperflare_recipes.components.pdl_compile import pdl_compile_options
+from hyperflare_recipes.components.weights import transient_storage_context
 from ignition.preparation.capture import capture_forwards, reset_captured_graphs
 from ignition.preparation.composition_tuning import (
     PreparedComposition,
@@ -40,6 +41,7 @@ from ignition.preparation.composition_tuning import (
     race_compositions,
 )
 from ignition.preparation.execution import GraphSignature
+from ignition.preparation.persistent import active_core_storage
 from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tuning import register_finalizer
 
@@ -2516,32 +2518,42 @@ class SharedExpertScheduleTuning:
                         group_compiled = {
                             name: dev_compiled[name] for name in forward_names.values()
                         }
-                        chosen = select_shared_expert_schedule(
-                            key=key,
-                            default_schedule=rep.default_schedule,
-                            session=session,
-                            build_candidate_forward=trial.build_candidate_forward,
-                            plans=trial.plans,
-                            output_tensor=trial.output_tensor,
-                            produce_inputs=trial.produce_inputs,
-                            holdout_producers=trial.holdout_producers,
-                            validate_output=trial.validate_output,
-                            reset_output=trial.reset_output,
-                            coordinator=coordinator,
-                            cache_policy=cache_policy,
-                            cache_root=cache_root,
-                            resident_bytes=by_device_resident_bytes[trial.output_tensor.device],
-                            race_session=race_session,
-                            signature_kind=trial.signature_kind,
-                            numerics=trial.numerics,
-                            workload=trial.workload,
-                            benchmark_repetitions=trial.benchmark_repetitions,
-                            owners=trial.owners,
-                            rtol=trial.rtol,
-                            atol=trial.atol,
-                            _precompiled=(group_graphs, group_compiled),
-                            _plan_digest=eff_plan_digest,
+                        group_storage = (
+                            active_core_storage()
+                            if trial.output_tensor.device.type == "cuda"
+                            else None
                         )
+                        # Scope each geometry race to its own CoreStorage transient pool so
+                        # temporary benchmark graph segments return to CUDA before the next
+                        # geometry group allocates, preventing cumulative pool growth across
+                        # uncached groups on tight-VRAM GPUs.
+                        with transient_storage_context(group_storage):
+                            chosen = select_shared_expert_schedule(
+                                key=key,
+                                default_schedule=rep.default_schedule,
+                                session=session,
+                                build_candidate_forward=trial.build_candidate_forward,
+                                plans=trial.plans,
+                                output_tensor=trial.output_tensor,
+                                produce_inputs=trial.produce_inputs,
+                                holdout_producers=trial.holdout_producers,
+                                validate_output=trial.validate_output,
+                                reset_output=trial.reset_output,
+                                coordinator=coordinator,
+                                cache_policy=cache_policy,
+                                cache_root=cache_root,
+                                resident_bytes=by_device_resident_bytes[trial.output_tensor.device],
+                                race_session=race_session,
+                                signature_kind=trial.signature_kind,
+                                numerics=trial.numerics,
+                                workload=trial.workload,
+                                benchmark_repetitions=trial.benchmark_repetitions,
+                                owners=trial.owners,
+                                rtol=trial.rtol,
+                                atol=trial.atol,
+                                _precompiled=(group_graphs, group_compiled),
+                                _plan_digest=eff_plan_digest,
+                            )
                         for name in forward_names.values():
                             retired = dev_compiled.pop(name, None)
                             if retired is not None:
