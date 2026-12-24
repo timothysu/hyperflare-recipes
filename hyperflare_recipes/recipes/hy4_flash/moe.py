@@ -159,7 +159,7 @@ class PreparedLatentMoE:
             and isinstance(workspace, ScratchArena)
             and workspace.overlap
             and (
-                source.shape[0] <= 256
+                source.shape[0] <= 64
                 if autotune_overlap
                 else (mode in ("decode", "verify") and source.shape[0] <= 64)
             )
