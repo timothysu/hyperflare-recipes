@@ -29,9 +29,10 @@ from .config import (
 )
 from .pool import INDEX_PAGE_RECORDS, PAGE_TOKENS
 
-# Bound per-launch prefill indexer score workspace (~512 MiB at 1M context) while cutting
-# selector launches 4x over 512-row slicing.
-INDEXER_QUERY_ROWS = 2048
+# Bound per-launch prefill indexer score workspace (~256 MiB at 1M context) while
+# cutting selector launches 2x over 512-row slicing and preserving >1.048M pure-VRAM
+# KV capacity at full concurrency 8 on 96 GiB SM120 GPUs.
+INDEXER_QUERY_ROWS = 1024
 INDEXER_PREFILL_RECORDS_PER_CALL = 65536
 PHYSICAL_WIDTH = GROUP_TOPK * INDEX_KPOOL + (INDEX_KPOOL - 1)  # 2051
 
