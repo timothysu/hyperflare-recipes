@@ -24,7 +24,11 @@ from ignition.preparation.tensor_metadata import record_numeric_tensor
 from .config import (
     ENGRAM_HEADS,
     HC_MULT,
+    KV_LORA_RANK,
     ModelConfig,
+    QK_NOPE_HEAD_DIM,
+    SWA_HEADS,
+    V_HEAD_DIM,
     VOCABULARY,
 )
 
@@ -40,6 +44,7 @@ class LatentMoEWeights:
     shared: MLPWeights
     combine_norm: torch.Tensor
     experts_a4_prefill: bool = False
+    experts_a4_prefill_terms: int | None = None
 
 
 @weight_container(("mlp", "post_fc2_norm"))
@@ -127,6 +132,8 @@ class ModelWeights:
         vision: bool = True,
         expert_scale_compression: str | None = "csf",
         lm_head_quantization: str | None = None,
+        swa_kv_quantization: str | None = None,
+        expert_prefill_terms: int | None = 2,
         draft_head_quantization: str | None = None,
         draft_body_quantization: str | None = None,
         online_mxfp8: bool = False,
@@ -134,6 +141,10 @@ class ModelWeights:
     ) -> ModelWeights:
         if lm_head_quantization not in (None, "bf12"):
             raise ValueError("Hy4-flash lm_head quantization must be None or 'bf12'")
+        if swa_kv_quantization not in (None, "mxfp8"):
+            raise ValueError("Hy4-flash SWA kv_b quantization must be None or 'mxfp8'")
+        if expert_prefill_terms not in (None, 1, 2):
+            raise ValueError("Hy4-flash expert prefill terms must be None, 1, or 2")
         if draft_head_quantization not in (None, "nvfp4", "mxfp8"):
             raise ValueError("Hy4-flash draft head quantization must be None, 'nvfp4', or 'mxfp8'")
         if draft_body_quantization not in (None, "bf12", "mxfp8"):
@@ -171,6 +182,8 @@ class ModelWeights:
             dfly=load_dfly,
             vision=load_vision,
             expert_scale_compression=expert_scale_compression,
+            swa_kv_quantization=swa_kv_quantization,
+            expert_prefill_terms=expert_prefill_terms,
             draft_body_quantization=draft_body_quantization,
             online_mxfp8=online_mxfp8,
             online_mxfp8_scope=online_mxfp8_scope,
@@ -239,6 +252,8 @@ class Hy4WeightLoader(DirectWeightLoader):
         dfly: bool = True,
         vision: bool = True,
         expert_scale_compression: str | None = "csf",
+        swa_kv_quantization: str | None = None,
+        expert_prefill_terms: int | None = 2,
         draft_body_quantization: str | None = None,
         online_mxfp8: bool = False,
         online_mxfp8_scope: str = "all",
@@ -247,6 +262,10 @@ class Hy4WeightLoader(DirectWeightLoader):
             raise ValueError("Hy4-flash recipe requires TP=1")
         if expert_scale_compression not in (None, "csf"):
             raise ValueError("Hy4-flash expert scale compression must be None or 'csf'")
+        if swa_kv_quantization not in (None, "mxfp8"):
+            raise ValueError("Hy4-flash SWA kv_b quantization must be None or 'mxfp8'")
+        if expert_prefill_terms not in (None, 1, 2):
+            raise ValueError("Hy4-flash expert prefill terms must be None, 1, or 2")
         if draft_body_quantization not in (None, "bf12", "mxfp8"):
             raise ValueError("Hy4-flash draft body quantization must be None, 'bf12', or 'mxfp8'")
         if online_mxfp8_scope not in ("all", "draft", "draft-head"):
@@ -256,11 +275,18 @@ class Hy4WeightLoader(DirectWeightLoader):
         self.dfly = dfly
         self.vision = vision
         self.expert_scale_compression = expert_scale_compression
+        self.swa_kv_quantization = swa_kv_quantization
+        self.expert_prefill_terms = expert_prefill_terms
         self.draft_body_quantization = draft_body_quantization
         self.online_mxfp8 = bool(online_mxfp8)
         self.online_mxfp8_scope = online_mxfp8_scope
         self._expert_scale_scratch: tuple[torch.Tensor, torch.Tensor] | None = None
         super().__init__(manifest, device, progress=progress)
+
+    def _a4_prefill_enabled(self) -> bool:
+        from hyperflare_recipes.components.sm103 import is_sm103
+
+        return self.expert_prefill_terms in (1, 2) and not is_sm103(self.device)
 
     @property
     def _quantize_target_dense(self) -> bool:
@@ -429,6 +455,34 @@ class Hy4WeightLoader(DirectWeightLoader):
     def _same_linear_format(self, prefixes: Sequence[str]) -> bool:
         return len({self.linear_format(p) for p in prefixes}) == 1
 
+    def _load_swa_kv_b(self, prefix: str, *, quantize_mxfp8: bool = False):
+        """Load SWA ``kv_b_proj`` in split ``[H*D_nope ; H*D_v, KV_LORA_RANK]`` row order.
+
+        Splitting K-NoPE and V rows lets unabsorbed prefill run one GEMM with a zero-copy
+        contiguous-head strided-row V view while decode/verify slice contiguous per-head K/V
+        weights from the same resident tensor (BF16 or MXFP8 with retained row scales).
+        """
+        fmt = self.linear_format(prefix)
+        if fmt == "bfloat16":
+            raw = self.load_linear(prefix, temporary=True)
+            view = raw.view(SWA_HEADS, QK_NOPE_HEAD_DIM + V_HEAD_DIM, KV_LORA_RANK)
+            split_tmp = torch.cat(
+                (
+                    view[:, :QK_NOPE_HEAD_DIM].reshape(SWA_HEADS * QK_NOPE_HEAD_DIM, KV_LORA_RANK),
+                    view[:, QK_NOPE_HEAD_DIM:].reshape(SWA_HEADS * V_HEAD_DIM, KV_LORA_RANK),
+                ),
+                dim=0,
+            ).contiguous()
+            del raw
+            if quantize_mxfp8:
+                packed = quantize_bf16_linear_as_mxfp8(split_tmp, retain_scale_rows=True)
+                del split_tmp
+                return packed, True
+            persisted = persistent_copy(split_tmp)
+            del split_tmp
+            return persisted, True
+        return self.load_linear(prefix), False
+
     def _load_attention(
         self,
         prefix: str,
@@ -438,6 +492,8 @@ class Hy4WeightLoader(DirectWeightLoader):
         allow_mxfp8: bool = False,
         allow_bf12: bool = False,
         require_post_proj_norm: bool = True,
+        split_swa_kv_b: bool = False,
+        quantize_swa_kv_b_mxfp8: bool = False,
     ) -> dict:
         group = [f"{prefix}.q_a_proj", f"{prefix}.kv_a_proj_with_mqa"]
         fused_gate = False
@@ -466,10 +522,17 @@ class Hy4WeightLoader(DirectWeightLoader):
             if (require_post_proj_norm or post_proj_key in self._sources)
             else None
         )
+        if split_swa_kv_b:
+            kv_b, kv_b_split_layout = self._load_swa_kv_b(
+                f"{prefix}.kv_b_proj", quantize_mxfp8=quantize_swa_kv_b_mxfp8
+            )
+        else:
+            kv_b, kv_b_split_layout = self.load_linear(f"{prefix}.kv_b_proj"), False
         return {
             "qkv_a": self._load_opt_mxfp8_group(tuple(group), allow=allow_mxfp8, bf12=allow_bf12),
             "q_b": self._load_opt_mxfp8(f"{prefix}.q_b_proj", allow=allow_mxfp8, bf12=allow_bf12),
-            "kv_b": self.load_linear(f"{prefix}.kv_b_proj"),
+            "kv_b": kv_b,
+            "kv_b_split_layout": kv_b_split_layout,
             "gate": None if fused_gate else self._load_opt_mxfp8(f"{prefix}.linear_gate", allow=allow_mxfp8, bf12=allow_bf12),
             "fused_gate": fused_gate,
             "fused_indexer_projs": fused_indexer,
@@ -546,7 +609,7 @@ class Hy4WeightLoader(DirectWeightLoader):
                 intermediate_size=inter_dim,
                 format="nvfp4",
                 activation_mode="a16",
-                a4_prefill=False,
+                a4_prefill=True if self._a4_prefill_enabled() else False,
                 swiglu_limit=limit,
                 swiglu_clamp_after_silu=False,
                 scale_compression=self.expert_scale_compression,
@@ -571,6 +634,8 @@ class Hy4WeightLoader(DirectWeightLoader):
             fuse_gate=True,
             indexer_prefix=f"{p}.self_attn.compressed_indexer" if is_idx else None,
             allow_mxfp8=allow_dense,
+            split_swa_kv_b=not is_idx,
+            quantize_swa_kv_b_mxfp8=(not is_idx and self.swa_kv_quantization == "mxfp8"),
         )
         indexer = (
             self._load_indexer(
@@ -605,7 +670,8 @@ class Hy4WeightLoader(DirectWeightLoader):
                     self._load_opt_mxfp8(f"{p}.mlp.shared_experts.down_proj", allow=allow_dense),
                 ),
                 combine_norm=self.load_tensor(f"{p}.mlp.combine_output_norm.weight"),
-                experts_a4_prefill=False,
+                experts_a4_prefill=self._a4_prefill_enabled(),
+                experts_a4_prefill_terms=self.expert_prefill_terms if self._a4_prefill_enabled() else None,
             )
 
         residual = {

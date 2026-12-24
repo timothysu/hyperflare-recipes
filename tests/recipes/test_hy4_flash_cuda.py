@@ -875,7 +875,8 @@ def test_online_mxfp8_loader_scopes_and_vision_cuda():
         assert isinstance(l0.mlp.mlp.gate_up, MXFP8LinearWeight)
         assert isinstance(l1.mlp.down_proj, MXFP8LinearWeight)
         assert isinstance(l1.mlp.shared.gate_up, MXFP8LinearWeight)
-        assert l1.mlp.experts_a4_prefill is False
+        assert l1.mlp.experts_a4_prefill is True
+        assert l1.mlp.experts_a4_prefill_terms == 2
         assert isinstance(l1.engram["kv_proj"], MXFP8LinearWeight)
         for i, block in enumerate(vis_loaded["blocks"]):
             p = f"vit.layers.{i}"
@@ -2067,7 +2068,7 @@ def test_mxfp8_target_head_and_prompt_scoring_cuda():
 
 @torch.no_grad()
 def test_dense_mxfp8_defaults_to_a16_at_prefill_width_cuda(tmp_path):
-    """Verify Hy4-flash dense MXFP8 projections stay A16 at prefill width unless --native-dense-activations is set."""
+    """Verify selective prefill-only W8A8 on large MXFP8 shapes (>= 14M weights) while small shapes and decode stay A16."""
     from b12x.preparation.types import require_prepared
     from hyperflare_recipes.components.weights import MLPWeights, quantize_bf16_linear_as_mxfp8
     from hyperflare_recipes.recipes.hy4_flash.weights import DenseMLPWeights
@@ -2098,16 +2099,19 @@ def test_dense_mxfp8_defaults_to_a16_at_prefill_width_cuda(tmp_path):
 
     tokens = 256
     x = (torch.randn(tokens, HIDDEN_SIZE, generator=gen, device=device) * 0.25).to(torch.bfloat16)
+    x_dec = x[:1].contiguous()
     pool = ContinuationPool.allocate(cfg, 2, 2, device, dfly=False)
     attn_scratch = AttentionScratch.allocate(tokens, 1, tokens, device)
+    dec_scratch = AttentionScratch.allocate(1, 1, 1, device)
     moe_scratch = MoEScratch.allocate(tokens, device, dense_width=1536)
     meta = _single_request_metadata(list(range(tokens)), start=0, state_row=1, pages=2, device=device)
+    meta_dec = _single_request_metadata([tokens], start=tokens, state_row=1, pages=2, device=device)
 
-    for native, expected_mode in ((False, "a16"), (True, "quantized")):
+    for native, expected_small, expected_dec in ((False, "a16", "a16"), (True, "quantized", "quantized")):
         arena = ScratchArena(device)
         with RecordedPreparationSession(
             device=device,
-            checkpoint=f"hy4-dense-mode-{expected_mode}",
+            checkpoint=f"hy4-dense-mode-{native}",
             workload_schema="dense-mode",
             numerical_policy="default",
             autotune_effort="off",
@@ -2116,18 +2120,28 @@ def test_dense_mxfp8_defaults_to_a16_at_prefill_width_cuda(tmp_path):
             session.register_scratch(arena)
             attn = PreparedSlidingAttention(
                 2, mx_attn, x, attn_scratch, meta, pool, rotary,
-                mode="prefill", eps=1e-5, session=session, name=f"swa_{expected_mode}", workspace=arena,
+                mode="prefill", eps=1e-5, session=session, name=f"swa_pre_{native}", workspace=arena,
+            )
+            attn_dec = PreparedSlidingAttention(
+                2, mx_attn, x_dec, dec_scratch, meta_dec, pool, rotary,
+                mode="decode", eps=1e-5, session=session, name=f"swa_dec_{native}", workspace=arena,
             )
             mlp = PreparedDenseMLP(
-                mx_mlp, x, moe_scratch, eps=1e-5, session=session, name=f"mlp_{expected_mode}", workspace=arena,
+                mx_mlp, x, moe_scratch, eps=1e-5, session=session, name=f"mlp_{native}", workspace=arena, mode="prefill",
             )
             session.tune()
-            for proj, src in (
-                (attn.qkv_a, x),
-                (attn.q_b, attn_scratch.q_resid),
-                (attn.o_proj, attn_scratch.expanded_swa.view(tokens, -1)),
-                (mlp.mlp.up_projection, x),
-                (mlp.mlp.down_projection, moe_scratch.dense_mlp.intermediate),
+            # Large prefill projections (>= 14M weights) always use quantized W8A8 on prefill.
+            for proj, src, expected_mode in (
+                (attn.qkv_a, x, "quantized"),
+                (attn.q_b, attn_scratch.q_resid, "quantized"),
+                (attn.o_proj, attn_scratch.expanded_swa.view(tokens, -1), "quantized"),
+                # Decode projections stay A16 unless --native-dense-activations is explicitly set.
+                (attn_dec.qkv_a, x_dec, expected_dec),
+                (attn_dec.q_b, dec_scratch.q_resid, expected_dec),
+                (attn_dec.o_proj, dec_scratch.expanded_swa.view(1, -1), expected_dec),
+                # Small MXFP8 projections (< 14M weights) stay A16 even on prefill unless native is set.
+                (mlp.mlp.up_projection, x, expected_small),
+                (mlp.mlp.down_projection, moe_scratch.dense_mlp.intermediate, expected_small),
             ):
                 if getattr(proj, "is_fused_swiglu_down", False):
                     assert expected_mode == "quantized"
@@ -2140,8 +2154,9 @@ def test_dense_mxfp8_defaults_to_a16_at_prefill_width_cuda(tmp_path):
                 assert state.config.mode == expected_mode, (proj.activation_mode, state.config.mode)
             pool.clear_for_preparation()
             out_a, _, _ = attn(x, meta)
+            out_d, _, _ = attn_dec(x_dec, meta_dec)
             out_m = mlp(x)
-            assert torch.isfinite(out_a).all() and torch.isfinite(out_m).all()
+            assert torch.isfinite(out_a).all() and torch.isfinite(out_d).all() and torch.isfinite(out_m).all()
 
 
 @torch.no_grad()
@@ -2616,3 +2631,148 @@ def test_bf12_csr_lm_head_and_dfly21_parity_cuda(tmp_path):
     for step, (a_lg, b_lg) in enumerate(zip(lg_bf12, lg_bf16, strict=True)):
         assert _relative_error(a_lg, b_lg) < 2e-3, f"step {step} BF12 vs BF16 rel_err={_relative_error(a_lg, b_lg)}"
         assert int(a_lg.argmax()) == int(b_lg.argmax()), f"step {step} top-1 mismatch"
+
+
+@torch.no_grad()
+def test_swa_unabsorbed_prefill_parity_split_mxfp8_and_cuda_graph(tmp_path):
+    """Verify unabsorbed SWA-512 varlen prefill across start_pos, partial tails, inactive rows,
+    split MXFP8 kv_b shared with decode, and compiled CUDA graph capture/replay."""
+    from hyperflare_recipes.components.weights import quantize_bf16_linear_as_mxfp8
+
+    device = torch.device("cuda:0")
+    cfg = _synthetic_config(tmp_path)
+    rotary = InterleavedMRoPE(cfg, device)
+    weights = _random_attention_weights(SWA_HEADS, device, seed=314)
+    # Build split-layout BF16 and MXFP8 kv_b sharing exact weights with decode.
+    kv_b_raw = weights["kv_b"]
+    kv_b_view = kv_b_raw.view(SWA_HEADS, QK_NOPE_HEAD_DIM + V_HEAD_DIM, KV_LORA_RANK)
+    kv_b_split = torch.cat(
+        (
+            kv_b_view[:, :QK_NOPE_HEAD_DIM].reshape(SWA_HEADS * QK_NOPE_HEAD_DIM, KV_LORA_RANK),
+            kv_b_view[:, QK_NOPE_HEAD_DIM:].reshape(SWA_HEADS * V_HEAD_DIM, KV_LORA_RANK),
+        ),
+        dim=0,
+    ).contiguous()
+    w_bf16_split = {**weights, "kv_b": kv_b_split, "kv_b_split_layout": True}
+    w_mxfp8_split = {
+        **weights,
+        "kv_b": quantize_bf16_linear_as_mxfp8(kv_b_split, retain_scale_rows=True),
+        "kv_b_split_layout": True,
+    }
+
+    total_len = 800
+    chunk = 512
+    torch.manual_seed(99)
+    x_full = (torch.randn(total_len, HIDDEN_SIZE, device=device, dtype=torch.float32) * 0.2).to(torch.bfloat16)
+    ref_full = _reference_mla_attention(x_full, weights, rotary, heads=SWA_HEADS, indexed=False, window=SWA_WINDOW)
+
+    for label, w_cur, tol in (("bf16", w_bf16_split, 0.015), ("mxfp8", w_mxfp8_split, 0.05)):
+        pool = ContinuationPool.allocate(cfg, 3, 4, device, dfly=False)
+        arena = ScratchArena(device)
+        examples: dict = {}
+        with RecordedPreparationSession(
+            device=device,
+            checkpoint=f"swa-unabs-{label}",
+            workload_schema=f"swa-unabs-{label}",
+            numerical_policy="default",
+            autotune_effort="off",
+        ) as sess:
+            sess.register_scratch(arena)
+            m_pre = Metadata.allocate(chunk, 1, 4, device, max_query_tokens=chunk)
+            sc_pre = AttentionScratch.allocate(chunk, 1, chunk, device)
+            prefill = PreparedSlidingAttention(
+                2,
+                w_cur,
+                torch.zeros(chunk, HIDDEN_SIZE, dtype=torch.bfloat16, device=device),
+                sc_pre,
+                m_pre,
+                pool,
+                rotary,
+                mode="prefill",
+                eps=1e-5,
+                session=sess,
+                name=f"swa_{label}_pre",
+                workspace=arena,
+                examples=examples,
+            )
+            assert prefill.use_unabsorbed is True
+
+            m_dec = Metadata.allocate(1, 1, 4, device, max_query_tokens=1)
+            sc_dec = AttentionScratch.allocate(1, 1, 1, device)
+            decode = PreparedSlidingAttention(
+                2,
+                w_cur,
+                torch.zeros(1, HIDDEN_SIZE, dtype=torch.bfloat16, device=device),
+                sc_dec,
+                m_dec,
+                pool,
+                rotary,
+                mode="decode",
+                eps=1e-5,
+                session=sess,
+                name=f"swa_{label}_dec",
+                workspace=arena,
+            )
+            sess.tune()
+
+            # Chunk 1: start=0, full 512 tokens.
+            m1 = _single_request_metadata(list(range(chunk)), start=0, state_row=1, pages=4, device=device)
+            out1, _, _ = prefill(x_full[:chunk], m1)
+            assert _relative_error(out1, ref_full[:chunk]) < tol
+
+            # Chunk 2: start=512, partial 287 live tokens + 225 padding rows (<0) inside 512 graph.
+            live2 = total_len - chunk - 1
+            x2 = torch.zeros(chunk, HIDDEN_SIZE, dtype=torch.bfloat16, device=device)
+            x2[:live2].copy_(x_full[chunk : chunk + live2])
+            m2 = _single_request_metadata(
+                list(range(chunk, chunk + live2)) + [-1] * (chunk - live2),
+                start=chunk,
+                state_row=1,
+                pages=4,
+                device=device,
+            )
+            out2, _, _ = prefill(x2, m2)
+            assert _relative_error(out2[:live2], ref_full[chunk : chunk + live2]) < tol
+            assert torch.all(out2[live2:] == 0)
+
+            # Decode step at pos=799 sharing the same split kv_b and committed ring.
+            md = _single_request_metadata([total_len - 1], start=total_len - 1, state_row=1, pages=4, device=device)
+            out_d, _, _ = decode(x_full[total_len - 1 : total_len], md)
+            assert _relative_error(out_d[0], ref_full[total_len - 1]) < tol
+
+            # Inactive request row (state_row=0, length=0): must return exact zeros and not mutate ring row 1.
+            ring_before = pool.window(2)[1].clone()
+            m_dead = _single_request_metadata([-1] * chunk, start=0, state_row=0, pages=4, device=device)
+            out_dead, _, _ = prefill(x2, m_dead)
+            assert torch.all(out_dead == 0)
+            assert torch.equal(pool.window(2)[1], ring_before)
+
+            # Compiled CUDA graph capture and replay with changing start_pos / lengths (both BF16 and MXFP8 split).
+            pool.clear_for_preparation()
+            x_buf = x_full[:chunk].clone()
+            y_buf = torch.empty(chunk, HIDDEN_SIZE, dtype=torch.bfloat16, device=device)
+            m_buf = _single_request_metadata(list(range(chunk)), start=0, state_row=1, pages=4, device=device)
+
+            def _step():
+                y_buf.copy_(prefill(x_buf, m_buf)[0])
+
+            compiled_fn = compile_forward(_step)
+            # Warmup compiled forward before graph capture.
+            compiled_fn()
+            pool.clear_for_preparation()
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g):
+                compiled_fn()
+            # Replay chunk 1 (start=0, len=512).
+            pool.clear_for_preparation()
+            g.replay()
+            assert _relative_error(y_buf, ref_full[:chunk]) < tol
+            # Replay chunk 2 (start=512, len=live2) in the same captured CUDA graph.
+            x_buf.copy_(x2)
+            m_buf.positions.copy_(m2.positions)
+            m_buf.starts.copy_(m2.starts)
+            m_buf.lengths.copy_(m2.lengths)
+            m_buf.query_start_loc.copy_(m2.query_start_loc)
+            g.replay()
+            assert _relative_error(y_buf[:live2], ref_full[chunk : chunk + live2]) < tol
+            assert torch.all(y_buf[live2:] == 0)

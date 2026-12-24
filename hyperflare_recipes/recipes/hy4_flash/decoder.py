@@ -215,6 +215,7 @@ class PreparedLayer:
                 session=session,
                 name=f"{name}.attention",
                 workspace=workspace,
+                examples=examples,
             )
 
         if config.is_sparse_mlp(index):
@@ -237,6 +238,7 @@ class PreparedLayer:
                 weights.mlp,
                 scratch.normalized,
                 scratch.moe,
+                mode=mode,
                 apply_post_norm=False,
                 eps=self.eps,
                 session=session,

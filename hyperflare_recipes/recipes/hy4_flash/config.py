@@ -45,6 +45,29 @@ def dense_activation_mode(session) -> str:
     return "quantized" if getattr(session, "native_dense_activations", False) else "a16"
 
 
+# Minimum weight element count for prefill-only MXFP8 W8A8 activation quantization.
+# Large SWA/Sparse/Layer-0 projections (>= 14M weights) gain 1.5x-1.85x on SM120 FP8
+# Tensor Cores during prefill, whereas smaller projections (shared MLP <= 9.4M,
+# sparse q_b 8.4M) and all decode/verify graphs run faster with BF16 activations (W8A16).
+_PREFILL_W8A8_MIN_WEIGHT_ELEMENTS = 14_000_000
+
+
+def prefill_dense_activation_mode(session, *, mode: str, weight) -> str:
+    """Select W8A8 only on large MXFP8 prefill projections; keep small shapes and decode/verify in W8A16."""
+    if getattr(session, "native_dense_activations", False):
+        return "quantized"
+    if mode != "prefill" or isinstance(weight, type(None)):
+        return "a16"
+    from b12x.gemm.blockscaled import MXFP8LinearWeight
+
+    if (
+        isinstance(weight, MXFP8LinearWeight)
+        and int(weight.in_features) * int(weight.out_features) >= _PREFILL_W8A8_MIN_WEIGHT_ELEMENTS
+    ):
+        return "quantized"
+    return "a16"
+
+
 @dataclass(frozen=True)
 class DFlyConfig:
     layers: int

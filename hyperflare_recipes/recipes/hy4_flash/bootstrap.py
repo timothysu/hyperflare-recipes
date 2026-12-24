@@ -162,6 +162,14 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.lm_head_quantization.lm_head_quantization
 
     @property
+    def swa_kv_quantization(self) -> str | None:
+        return self.parameters.swa_kv_quantization.swa_kv_quantization
+
+    @property
+    def expert_prefill_terms(self) -> int:
+        return self.parameters.expert_prefill.expert_prefill_terms
+
+    @property
     def draft_head_quantization(self) -> str | None:
         return self.parameters.draft_quantization.draft_head_quantization
 
@@ -180,6 +188,10 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("--mtp-only requires enabled learned speculation with positive draft depth")
         if self.lm_head_quantization not in (None, "bf12"):
             raise ValueError("Hy4-flash lm_head quantization must be omitted or 'bf12'")
+        if self.swa_kv_quantization not in (None, "mxfp8"):
+            raise ValueError("Hy4-flash SWA kv_b quantization must be omitted or 'mxfp8'")
+        if self.expert_prefill_terms not in (1, 2):
+            raise ValueError("Hy4-flash expert prefill terms must be 1 or 2")
         if self.draft_head_quantization not in (None, "nvfp4", "mxfp8"):
             raise ValueError("Hy4-flash draft head quantization must be omitted, 'nvfp4', or 'mxfp8'")
         if self.draft_body_quantization not in (None, "bf12", "mxfp8"):
@@ -293,6 +305,8 @@ def prepare_rank(
             vision=not config.language_model_only,
             expert_scale_compression=config.expert_scale_compression,
             lm_head_quantization=config.lm_head_quantization,
+            swa_kv_quantization=config.swa_kv_quantization,
+            expert_prefill_terms=config.expert_prefill_terms,
             draft_head_quantization=config.draft_head_quantization,
             draft_body_quantization=config.draft_body_quantization,
             online_mxfp8=config.online_mxfp8,
@@ -398,10 +412,16 @@ def prepare_rank(
             "contract": "hy4_flash.graph-inputs.v1",
             "vision": weights.vision is not None,
             "draft_head_quantization": config.draft_head_quantization,
-            "experts_a4_prefill": False,
+            "experts_a4_prefill": any(
+                getattr(layer.mlp, "experts_a4_prefill", False) for layer in weights.layers
+            ),
+            "experts_a4_prefill_terms": config.expert_prefill_terms,
+            "swa_unabsorbed_prefill": True,
         }
         if config.lm_head_quantization is not None:
             identity_payload["lm_head_quantization"] = config.lm_head_quantization
+        if config.swa_kv_quantization is not None:
+            identity_payload["swa_kv_quantization"] = config.swa_kv_quantization
         if config.draft_body_quantization is not None:
             identity_payload["draft_body_quantization"] = config.draft_body_quantization
         if config.online_mxfp8:

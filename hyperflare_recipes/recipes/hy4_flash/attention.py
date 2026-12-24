@@ -26,10 +26,16 @@ from hyperflare_recipes.components.sparse_mla import (
 from hyperflare_recipes.components.swa_mla_prefill import (
     PreparedSwaMlaPrefill,
     commit_swa_ring,
+    pack_swa_unabsorbed_k,
     stage_swa_ring,
+    stage_swa_ring_split,
+    warmup_pack_swa_unabsorbed_k,
     warmup_stage_swa_ring,
+    warmup_stage_swa_ring_split,
 )
+from hyperflare_recipes.components.varlen_attention import PreparedVarlenAttention
 from ignition.components.state import scatter_rows
+from ignition.preparation.examples import declaration_tensor
 from ignition.preparation.persistent import persistent_copy
 
 from .config import (
@@ -45,7 +51,7 @@ from .config import (
     SWA_HEADS,
     SWA_WINDOW,
     V_HEAD_DIM,
-    dense_activation_mode,
+    prefill_dense_activation_mode,
 )
 from .indexer import IndexScratch, PreparedCompressedIndexer
 from .pool import PAGE_TOKENS, SPARSE_RECORD_BYTES, SWA_RECORD_WIDTH
@@ -96,12 +102,38 @@ def prepare_sparse_slots(metadata) -> tuple[torch.Tensor, torch.Tensor, torch.Te
     return (live, token_slots, visible)
 
 
-def split_kv_b_weights(kv_b, heads: int):
-    """Split ``kv_b_proj`` into batched query-absorption and value-expansion operands."""
+def split_kv_b_weights(kv_b, heads: int, *, split_layout: bool = False):
+    """Split ``kv_b_proj`` into batched query-absorption and value-expansion operands.
+
+    When ``split_layout`` is True, rows are stored as ``[heads * QK_NOPE_HEAD_DIM ; heads * V_HEAD_DIM]``
+    rather than interleaved per head.
+    """
+    k_rows = heads * QK_NOPE_HEAD_DIM
     if isinstance(kv_b, torch.Tensor):
+        if split_layout:
+            return (
+                kv_b[:k_rows].view(heads, QK_NOPE_HEAD_DIM, KV_LORA_RANK),
+                kv_b[k_rows:].view(heads, V_HEAD_DIM, KV_LORA_RANK),
+                BatchedUnquantizedProjection,
+            )
         view = kv_b.view(heads, QK_NOPE_HEAD_DIM + V_HEAD_DIM, KV_LORA_RANK)
         return view[:, :QK_NOPE_HEAD_DIM], view[:, QK_NOPE_HEAD_DIM:], BatchedUnquantizedProjection
     packed = kv_b.weight
+    if split_layout:
+        total_rows = heads * (QK_NOPE_HEAD_DIM + V_HEAD_DIM)
+        values = packed.values.view(total_rows, KV_LORA_RANK)
+        scales = packed.scale_rows.view(total_rows, KV_LORA_RANK // 32)
+        return (
+            (
+                values[:k_rows].view(heads, QK_NOPE_HEAD_DIM, KV_LORA_RANK),
+                scales[:k_rows].view(heads, QK_NOPE_HEAD_DIM, KV_LORA_RANK // 32),
+            ),
+            (
+                values[k_rows:].view(heads, V_HEAD_DIM, KV_LORA_RANK),
+                scales[k_rows:].view(heads, V_HEAD_DIM, KV_LORA_RANK // 32),
+            ),
+            BatchedQuantizedProjection,
+        )
     values = packed.values.view(heads, QK_NOPE_HEAD_DIM + V_HEAD_DIM, KV_LORA_RANK)
     scales = packed.scale_rows.view(heads, QK_NOPE_HEAD_DIM + V_HEAD_DIM, KV_LORA_RANK // 32)
     return (
@@ -285,7 +317,6 @@ class PreparedSparseAttention:
 
         self.fused_gate = bool(weights.get("fused_gate", False))
         self.fused_indexer_projs = bool(weights.get("fused_indexer_projs", False))
-        dense_mode = dense_activation_mode(session)
         qkv_out_dim = _projection_out_features(weights["qkv_a"])
         proj_buf = scratch.projected_view(tokens, qkv_out_dim)
         self.qkv_a = prepare_projection(
@@ -295,7 +326,7 @@ class PreparedSparseAttention:
             session=session,
             name=f"{name}.qkv_a",
             workspace=workspace,
-            activation_mode=dense_mode,
+            activation_mode=prefill_dense_activation_mode(session, mode=mode, weight=weights["qkv_a"]),
         ).functional(session=session)
         self.q_norm = PreparedRMSNorm(
             proj_buf[:, :Q_LORA_RANK],
@@ -320,10 +351,12 @@ class PreparedSparseAttention:
             session=session,
             name=f"{name}.q_b",
             workspace=workspace,
-            activation_mode=dense_mode,
+            activation_mode=prefill_dense_activation_mode(session, mode=mode, weight=weights["q_b"]),
         ).functional(session=session)
 
-        absorb_w, expand_w, batched_cls = split_kv_b_weights(weights["kv_b"], SPARSE_HEADS)
+        absorb_w, expand_w, batched_cls = split_kv_b_weights(
+            weights["kv_b"], SPARSE_HEADS, split_layout=bool(weights.get("kv_b_split_layout", False))
+        )
         self.quantized_kv_b = batched_cls is BatchedQuantizedProjection
         self.query_absorption = batched_cls(
             scratch.q_sparse[:, :, :QK_NOPE_HEAD_DIM].transpose(0, 1),
@@ -352,7 +385,7 @@ class PreparedSparseAttention:
                 session=session,
                 name=f"{name}.gate",
                 workspace=workspace,
-                activation_mode=dense_mode,
+                activation_mode=prefill_dense_activation_mode(session, mode=mode, weight=weights["gate"]),
             ).functional(session=session)
         )
         self.o_proj = prepare_projection(
@@ -362,7 +395,7 @@ class PreparedSparseAttention:
             session=session,
             name=f"{name}.o_proj",
             workspace=workspace,
-            activation_mode=dense_mode,
+            activation_mode=prefill_dense_activation_mode(session, mode=mode, weight=weights["o_proj"]),
         ).functional(session=session)
         self.post_proj_norm = (
             PreparedRMSNorm(
@@ -573,8 +606,11 @@ def apply_attention_sink(
     return torch.where(live[:, None, None], scaled, 0)
 
 
+_UNABSORBED_SWA_MIN_TOKENS = 256
+
+
 class PreparedSlidingAttention:
-    """64-head BF16 sliding-window-512 MLA with direct-ring prefill and exact FP32 sink."""
+    """64-head BF16 sliding-window-512 MLA with unabsorbed varlen prefill and exact FP32 sink."""
 
     def __init__(
         self,
@@ -591,6 +627,7 @@ class PreparedSlidingAttention:
         session,
         name: str,
         workspace,
+        examples: dict | None = None,
         apply_post_norm: bool = True,
     ):
         self.layer = layer
@@ -604,6 +641,15 @@ class PreparedSlidingAttention:
         rows = metadata.starts.numel()
         device = source.device
         self.max_query_tokens = metadata.max_query_tokens
+        kv_b_weight = weights["kv_b"]
+        kv_b_split_layout = bool(weights.get("kv_b_split_layout", False))
+        self.use_unabsorbed = (
+            mode == "prefill"
+            and rows == 1
+            and tokens >= _UNABSORBED_SWA_MIN_TOKENS
+            and (isinstance(kv_b_weight, torch.Tensor) or kv_b_split_layout)
+        )
+        self.kv_tot = (SWA_WINDOW - 1) + tokens if self.use_unabsorbed else 0
         if mode == "prefill":
             self.stage_len = 0
             self.pages_per_row = 0
@@ -616,7 +662,6 @@ class PreparedSlidingAttention:
             )
 
         self.fused_gate = bool(weights.get("fused_gate", False))
-        dense_mode = dense_activation_mode(session)
         qkv_out_dim = _projection_out_features(weights["qkv_a"])
         proj_buf = scratch.projected_view(tokens, qkv_out_dim)
         self.qkv_a = prepare_projection(
@@ -626,7 +671,7 @@ class PreparedSlidingAttention:
             session=session,
             name=f"{name}.qkv_a",
             workspace=workspace,
-            activation_mode=dense_mode,
+            activation_mode=prefill_dense_activation_mode(session, mode=mode, weight=weights["qkv_a"]),
         ).functional(session=session)
         self.q_norm = PreparedRMSNorm(
             proj_buf[:, :Q_LORA_RANK],
@@ -651,10 +696,131 @@ class PreparedSlidingAttention:
             session=session,
             name=f"{name}.q_b",
             workspace=workspace,
-            activation_mode=dense_mode,
+            activation_mode=prefill_dense_activation_mode(session, mode=mode, weight=weights["q_b"]),
         ).functional(session=session)
 
-        absorb_w, expand_w, batched_cls = split_kv_b_weights(weights["kv_b"], SWA_HEADS)
+        self.gate_proj = (
+            None
+            if self.fused_gate
+            else prepare_projection(
+                source,
+                weights["gate"],
+                scratch.gate_swa,
+                session=session,
+                name=f"{name}.gate",
+                workspace=workspace,
+                activation_mode=prefill_dense_activation_mode(session, mode=mode, weight=weights["gate"]),
+            ).functional(session=session)
+        )
+        self.o_proj = prepare_projection(
+            scratch.expanded_swa.view(tokens, -1),
+            weights["o_proj"],
+            scratch.o_proj_out,
+            session=session,
+            name=f"{name}.o_proj",
+            workspace=workspace,
+            activation_mode=prefill_dense_activation_mode(session, mode=mode, weight=weights["o_proj"]),
+        ).functional(session=session)
+        self.post_proj_norm = (
+            PreparedRMSNorm(
+                scratch.o_proj_out,
+                weights["post_proj_norm"],
+                scratch.output,
+                eps=eps,
+                session=session,
+                name=f"{name}.post_proj_norm",
+            ).functional()
+            if apply_post_norm
+            else None
+        )
+
+        if self.use_unabsorbed:
+            self.quantized_kv_b = not isinstance(kv_b_weight, torch.Tensor)
+            self.query_absorption = ()
+            self.value_expansion = ()
+            self.attention = None
+            if kv_b_split_layout:
+                kv_b_split = kv_b_weight
+            else:
+                view = kv_b_weight.view(SWA_HEADS, QK_NOPE_HEAD_DIM + V_HEAD_DIM, KV_LORA_RANK)
+                kv_b_split = persistent_copy(
+                    torch.cat(
+                        (
+                            view[:, :QK_NOPE_HEAD_DIM].reshape(SWA_HEADS * QK_NOPE_HEAD_DIM, KV_LORA_RANK),
+                            view[:, QK_NOPE_HEAD_DIM:].reshape(SWA_HEADS * V_HEAD_DIM, KV_LORA_RANK),
+                        ),
+                        dim=0,
+                    ).contiguous()
+                )
+
+            def _decl(role: str, shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
+                if examples is not None:
+                    return declaration_tensor(examples, f"swa_unabs.{self.kv_tot}.{role}", shape, dtype, device)
+                return torch.zeros(shape, dtype=dtype, device=device)
+
+            staged_nope_decl = _decl("staged_nope", (self.kv_tot, KV_LORA_RANK), source.dtype)
+            staged_rope_decl = _decl("staged_rope", (self.kv_tot, QK_ROPE_HEAD_DIM), source.dtype)
+            kv_out_decl = _decl(
+                "kv_out", (self.kv_tot, SWA_HEADS * (QK_NOPE_HEAD_DIM + V_HEAD_DIM)), source.dtype
+            )
+            k_unabs_decl = _decl("k_unabs", (self.kv_tot, SWA_HEADS, QK_HEAD_DIM), source.dtype)
+            v_unabs_decl = kv_out_decl[:, SWA_HEADS * QK_NOPE_HEAD_DIM :].view(
+                self.kv_tot, SWA_HEADS, V_HEAD_DIM
+            )
+            cu_q_decl = _decl("cu_q", (2,), torch.int32)
+            cu_k_decl = _decl("cu_k", (2,), torch.int32)
+
+            kv_decl = scratch.projected_fused[: tokens * SWA_RECORD_WIDTH].view(tokens, SWA_RECORD_WIDTH)
+            warmup_stage_swa_ring_split(
+                self.window,
+                kv_decl,
+                staged_nope_decl,
+                staged_rope_decl,
+                metadata.state_rows,
+                metadata.starts,
+                metadata.query_start_loc,
+                metadata.lengths,
+                SWA_WINDOW,
+            )
+            warmup_pack_swa_unabsorbed_k(
+                kv_out_decl[:, : SWA_HEADS * QK_NOPE_HEAD_DIM],
+                staged_rope_decl,
+                k_unabs_decl,
+            )
+
+            self.kv_b_proj = prepare_projection(
+                staged_nope_decl,
+                kv_b_split,
+                kv_out_decl,
+                session=session,
+                name=f"{name}.kv_b",
+                workspace=workspace,
+                activation_mode=prefill_dense_activation_mode(session, mode=mode, weight=kv_b_split),
+            ).functional(session=session)
+            self.unabsorbed_attention = PreparedVarlenAttention(
+                scratch.q_swa,
+                k_unabs_decl,
+                v_unabs_decl,
+                cu_q_decl,
+                scratch.expanded_swa,
+                cu_k=cu_k_decl,
+                max_seqlen=tokens,
+                max_seqlen_k=self.kv_tot,
+                causal=True,
+                window=(SWA_WINDOW - 1, 0),
+                sink=self.sink,
+                softmax_scale=MLA_SCALE,
+                session=session,
+                workspace=workspace,
+                name=f"{name}.attention",
+            ).functional(session=session)
+            return
+
+        self.kv_b_proj = None
+        self.unabsorbed_attention = None
+        absorb_w, expand_w, batched_cls = split_kv_b_weights(
+            kv_b_weight, SWA_HEADS, split_layout=kv_b_split_layout
+        )
         self.quantized_kv_b = batched_cls is BatchedQuantizedProjection
         # b12x MXFP8 batched GEMM qualifies batch sizes {8, 16, 32}; partition 64 SWA
         # heads into two 32-head groups sharing the same packed MXFP8 weight storage.
@@ -703,41 +869,6 @@ class PreparedSlidingAttention:
                     name=f"{name}.expand_value",
                 ).functional(session=session),
             )
-
-        self.gate_proj = (
-            None
-            if self.fused_gate
-            else prepare_projection(
-                source,
-                weights["gate"],
-                scratch.gate_swa,
-                session=session,
-                name=f"{name}.gate",
-                workspace=workspace,
-                activation_mode=dense_mode,
-            ).functional(session=session)
-        )
-        self.o_proj = prepare_projection(
-            scratch.expanded_swa.view(tokens, -1),
-            weights["o_proj"],
-            scratch.o_proj_out,
-            session=session,
-            name=f"{name}.o_proj",
-            workspace=workspace,
-            activation_mode=dense_mode,
-        ).functional(session=session)
-        self.post_proj_norm = (
-            PreparedRMSNorm(
-                scratch.o_proj_out,
-                weights["post_proj_norm"],
-                scratch.output,
-                eps=eps,
-                session=session,
-                name=f"{name}.post_proj_norm",
-            ).functional()
-            if apply_post_norm
-            else None
-        )
 
         if mode == "prefill":
             kv_decl = scratch.projected_fused[: tokens * SWA_RECORD_WIDTH].view(tokens, SWA_RECORD_WIDTH)
@@ -831,6 +962,71 @@ class PreparedSlidingAttention:
         del q_resid
         q_nope, q_rope = q_raw.split((QK_NOPE_HEAD_DIM, QK_ROPE_HEAD_DIM), dim=-1)
         q_rope_rot = self.rotary.apply(q_rope, cos, sin)
+
+        if self.use_unabsorbed:
+            q_unabs = torch.cat((q_nope, q_rope_rot), dim=-1).contiguous()
+            del q_raw, q_nope, q_rope, q_rope_rot
+
+            # Stage chronological prior ring history + current chunk records before committing new tokens.
+            staged_nope = torch.empty((self.kv_tot, KV_LORA_RANK), dtype=dtype, device=source.device)
+            staged_rope = torch.empty((self.kv_tot, QK_ROPE_HEAD_DIM), dtype=dtype, device=source.device)
+            stage_swa_ring_split(
+                self.window,
+                kv_record,
+                staged_nope,
+                staged_rope,
+                m.state_rows,
+                m.starts,
+                m.query_start_loc,
+                m.lengths,
+                SWA_WINDOW,
+            )
+            if window_cache is not None:
+                _, live, ring_write_slots = prepare_swa_plan(
+                    m, swa_stage_tokens(self.max_query_tokens), self.max_query_tokens
+                )
+                wc_bf16 = window_cache.view(torch.bfloat16).view(
+                    rows, SWA_WINDOW + self.max_query_tokens, SWA_RECORD_WIDTH
+                )
+                scatter_rows(kv_record, ring_write_slots, wc_bf16.view(-1, SWA_RECORD_WIDTH), live, allow_zero=True)
+                commit_record = None
+            elif self.deferred:
+                commit_record = kv_record
+            else:
+                self.commit(m.lengths, kv_record, m)
+                commit_record = None
+            del kv_record
+
+            kv_out = self.kv_b_proj(staged_nope)
+            del staged_nope
+            k_unabs = torch.empty((self.kv_tot, SWA_HEADS, QK_HEAD_DIM), dtype=dtype, device=source.device)
+            pack_swa_unabsorbed_k(kv_out[:, : SWA_HEADS * QK_NOPE_HEAD_DIM], staged_rope, k_unabs)
+            del staged_rope
+            v_unabs = kv_out[:, SWA_HEADS * QK_NOPE_HEAD_DIM :].view(self.kv_tot, SWA_HEADS, V_HEAD_DIM)
+
+            state_row = m.state_rows[0]
+            q_base = m.query_start_loc[0].to(torch.int64)
+            span_len = (m.query_start_loc[1].to(torch.int64) - q_base).clamp(0, tokens)
+            live_req = state_row > 0
+            seq_len = torch.where(
+                live_req, m.lengths[0].to(torch.int64).clamp(0, tokens).minimum(span_len), 0
+            )
+            hist_len = torch.where(
+                live_req & (seq_len > 0), m.starts[0].to(torch.int64).clamp(0, SWA_WINDOW - 1), 0
+            )
+            zero_i32 = torch.zeros(1, dtype=torch.int32, device=source.device)
+            cu_q = torch.cat((zero_i32, seq_len.to(torch.int32).view(1)))
+            cu_k = torch.cat((zero_i32, (hist_len + seq_len).to(torch.int32).view(1)))
+            expanded = self.unabsorbed_attention(q_unabs, k_unabs, v_unabs, cu_q, cu_k=cu_k).view(tokens, -1)
+            del q_unabs, k_unabs, v_unabs, kv_out
+            expanded = torch.where((m.positions >= 0)[:, None], expanded, 0)
+
+            if gate is None:
+                gate = self.gate_proj(source)
+            gated = (expanded * torch.sigmoid(gate)).contiguous()
+            projected_out = self.o_proj(gated)
+            output = projected_out if self.post_proj_norm is None else self.post_proj_norm(projected_out)
+            return output, commit_record, None
 
         if self.quantized_kv_b:
             half = SWA_HEADS // 2

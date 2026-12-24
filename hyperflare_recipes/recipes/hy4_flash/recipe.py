@@ -59,6 +59,56 @@ def _bf12_lm_head_weight_savings(rows: int = 120832, hidden_size: int = 3072) ->
     return max(0, bf16_bytes - bf12_bytes)
 
 
+def _mxfp8_swa_kv_b_weight_savings(layers: int = 30, rows: int = 64 * (192 + 256), cols: int = 512) -> int:
+    """Estimated resident VRAM saved by packing 30 SWA kv_b projections into MXFP8 (with row + MMA scales)."""
+    bf16_bytes = rows * cols * 2
+    mxfp8_bytes = rows * cols + 2 * (rows * (cols // 32))
+    return max(0, layers * (bf16_bytes - mxfp8_bytes))
+
+
+@dataclass(frozen=True)
+class SwaKvQuantizationParameters(ParameterGroup):
+    """Optional online MXFP8 quantization for sliding-window kv_b projections."""
+
+    default_group: ClassVar[str | None] = "advanced options"
+
+    swa_kv_quantization: str | None = param(
+        None,
+        flag="--swa-kv-quantization",
+        choices=("mxfp8",),
+        scope=ParameterScope.TARGET_WEIGHT,
+        default_label="checkpoint precision",
+        help="quantize the 30 BF16 sliding-window kv_b projections to MXFP8 on SM120/SM121;"
+        " saves ~413 MiB of resident VRAM and accelerates unabsorbed SWA prefill with W8A8",
+        status_label=lambda v: f"swa kv_b {v}" if v else None,
+    )
+
+    def validate(self, context: ParameterContext) -> None:
+        super().validate(context)
+        if self.swa_kv_quantization == "mxfp8":
+            if any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
+                raise UsageError("--swa-kv-quantization mxfp8 requires SM120 or SM121 GPUs")
+
+
+@dataclass(frozen=True)
+class ExpertPrefillParameters(ParameterGroup):
+    """Calibrated NVFP4 activation term count for SM120/SM121 routed-expert prefill."""
+
+    default_group: ClassVar[str | None] = "advanced options"
+
+    expert_prefill_terms: int = param(
+        2,
+        flag="--expert-prefill-terms",
+        value_type=int,
+        choices=(1, 2),
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="2",
+        help="NVFP4 activation planes for routed LatentMoE prefill on SM120/SM121 (decode stays W4A16):"
+        " 2 = two-term value+residual (near-lossless), 1 = single-term NVFP4 (fastest prefill)",
+        status_label=lambda v: f"moe prefill a4x{v}" if v in (1, 2) else None,
+    )
+
+
 @dataclass(frozen=True)
 class LMHeadQuantizationParameters(ParameterGroup):
     """Optional bit-exact BF12 + CSR packing for Hy4-flash vocabulary projection."""
@@ -104,6 +154,8 @@ class Hy4FlashParameters(RecipeParameters):
         inherit_dflash2_draft_body=False,
     )
     lm_head_quantization: LMHeadQuantizationParameters = LMHeadQuantizationParameters()
+    swa_kv_quantization: SwaKvQuantizationParameters = SwaKvQuantizationParameters()
+    expert_prefill: ExpertPrefillParameters = ExpertPrefillParameters()
     draft_quantization: DraftQuantizationParameters = DraftQuantizationParameters(
         draft_head_choices=("nvfp4", "mxfp8"),
         draft_body_choices=("bf12", "mxfp8"),
@@ -127,6 +179,8 @@ class Hy4FlashParameters(RecipeParameters):
         weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
         if self.lm_head_quantization.lm_head_quantization == "bf12":
             weights_bytes -= _bf12_lm_head_weight_savings()
+        if self.swa_kv_quantization.swa_kv_quantization == "mxfp8":
+            weights_bytes -= _mxfp8_swa_kv_b_weight_savings()
         return weights_bytes
 
 

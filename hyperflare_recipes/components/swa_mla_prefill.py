@@ -648,6 +648,245 @@ def _fake_stage_swa_ring(
     pass
 
 
+@triton.jit
+def _stage_swa_ring_split_kernel(
+    WIN_PTR,
+    KV_PTR,
+    NOPE_OUT_PTR,
+    ROPE_OUT_PTR,
+    STATE_ROW_PTR,
+    START_PTR,
+    QSL_PTR,
+    LEN_PTR,
+    stride_wr,
+    stride_wt,
+    stride_kt,
+    stride_nt,
+    stride_rt,
+    TOTAL_TOKENS: tl.constexpr,
+    WINDOW: tl.constexpr,
+    D_NOPE: tl.constexpr,
+    D_ROPE: tl.constexpr,
+):
+    j = tl.program_id(0)
+    state_row = tl.load(STATE_ROW_PTR).to(tl.int64)
+    start = tl.load(START_PTR).to(tl.int64)
+    q_base = tl.load(QSL_PTR).to(tl.int64)
+    length = tl.load(LEN_PTR).to(tl.int64)
+
+    hist_len = tl.minimum(tl.maximum(start, 0), WINDOW - 1)
+    hist_start = tl.maximum(0, start - hist_len)
+    live_req = (length > 0) & (state_row > 0)
+
+    c_nope = tl.arange(0, D_NOPE)
+    c_rope = tl.arange(0, D_ROPE)
+    if j < hist_len:
+        ring_slot = (hist_start + j) % WINDOW
+        src_base = WIN_PTR + state_row * stride_wr + ring_slot * stride_wt
+        nope = tl.load(src_base + c_nope, mask=live_req, other=0.0, eviction_policy="evict_first")
+        rope = tl.load(src_base + D_NOPE + c_rope, mask=live_req, other=0.0, eviction_policy="evict_first")
+    else:
+        new_off = j - hist_len
+        src_row = q_base + new_off
+        in_bounds = live_req & (new_off < length) & (src_row >= 0) & (src_row < TOTAL_TOKENS)
+        src_base = KV_PTR + src_row * stride_kt
+        nope = tl.load(src_base + c_nope, mask=in_bounds, other=0.0)
+        rope = tl.load(src_base + D_NOPE + c_rope, mask=in_bounds, other=0.0)
+    tl.store(NOPE_OUT_PTR + j.to(tl.int64) * stride_nt + c_nope, nope)
+    tl.store(ROPE_OUT_PTR + j.to(tl.int64) * stride_rt + c_rope, rope)
+
+
+def warmup_stage_swa_ring_split(
+    window: torch.Tensor,
+    kv_record: torch.Tensor,
+    staged_nope: torch.Tensor,
+    staged_rope: torch.Tensor,
+    state_rows: torch.Tensor,
+    starts: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    lengths: torch.Tensor,
+    window_size: int,
+) -> None:
+    """Warm up the single-request split SWA ring-staging kernel before CUDA graph capture."""
+    if isinstance(window, torch._subclasses.FakeTensor):
+        return
+    tokens = kv_record.shape[0]
+    stage_len, d_nope = staged_nope.shape
+    d_rope = staged_rope.shape[1]
+    if tokens == 0 or stage_len == 0:
+        return
+    compiled = warmup_triton(
+        _stage_swa_ring_split_kernel,
+        (
+            window,
+            kv_record,
+            staged_nope,
+            staged_rope,
+            state_rows,
+            starts,
+            query_start_loc,
+            lengths,
+            window.stride(0),
+            window.stride(1),
+            kv_record.stride(0),
+            staged_nope.stride(0),
+            staged_rope.stride(0),
+            tokens,
+            window_size,
+            d_nope,
+            d_rope,
+        ),
+        (stage_len,),
+        num_warps=4,
+    )
+    compiled._init_handles()
+
+
+@torch.library.custom_op("flare::swa_ring_stage_split", mutates_args=("staged_nope", "staged_rope"))
+def stage_swa_ring_split(
+    window: torch.Tensor,
+    kv_record: torch.Tensor,
+    staged_nope: torch.Tensor,
+    staged_rope: torch.Tensor,
+    state_rows: torch.Tensor,
+    starts: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    lengths: torch.Tensor,
+    window_size: int,
+) -> None:
+    """Stage single-request chronological SWA ring history + new records into contiguous NoPE and RoPE buffers."""
+    tokens = kv_record.shape[0]
+    stage_len, d_nope = staged_nope.shape
+    d_rope = staged_rope.shape[1]
+    if tokens == 0 or stage_len == 0:
+        return
+    _stage_swa_ring_split_kernel[(stage_len,)](
+        window,
+        kv_record,
+        staged_nope,
+        staged_rope,
+        state_rows,
+        starts,
+        query_start_loc,
+        lengths,
+        window.stride(0),
+        window.stride(1),
+        kv_record.stride(0),
+        staged_nope.stride(0),
+        staged_rope.stride(0),
+        TOTAL_TOKENS=tokens,
+        WINDOW=window_size,
+        D_NOPE=d_nope,
+        D_ROPE=d_rope,
+        num_warps=4,
+    )
+
+
+@stage_swa_ring_split.register_fake
+def _fake_stage_swa_ring_split(
+    window,
+    kv_record,
+    staged_nope,
+    staged_rope,
+    state_rows,
+    starts,
+    query_start_loc,
+    lengths,
+    window_size,
+):
+    pass
+
+
+@triton.jit
+def _pack_swa_unabsorbed_k_kernel(
+    K_NOPE_PTR,
+    K_ROPE_PTR,
+    K_OUT_PTR,
+    stride_nt,
+    stride_rt,
+    stride_ot,
+    stride_oh,
+    D_NOPE: tl.constexpr,
+    D_ROPE: tl.constexpr,
+):
+    pid_t = tl.program_id(0).to(tl.int64)
+    pid_h = tl.program_id(1).to(tl.int64)
+    base_n = K_NOPE_PTR + pid_t * stride_nt + pid_h * D_NOPE
+    base_r = K_ROPE_PTR + pid_t * stride_rt
+    base_o = K_OUT_PTR + pid_t * stride_ot + pid_h * stride_oh
+    # D_NOPE == 192 (128 + 64) and D_ROPE == 64; handle arbitrary multiples of 64.
+    c64 = tl.arange(0, 64)
+    for off in tl.static_range(0, D_NOPE, 64):
+        vals = tl.load(base_n + off + c64)
+        tl.store(base_o + off + c64, vals)
+    for off in tl.static_range(0, D_ROPE, 64):
+        vr = tl.load(base_r + off + c64)
+        tl.store(base_o + D_NOPE + off + c64, vr)
+
+
+def warmup_pack_swa_unabsorbed_k(
+    k_nope: torch.Tensor,
+    k_rope: torch.Tensor,
+    k_out: torch.Tensor,
+) -> None:
+    """Warm up the unabsorbed SWA key-packing Triton kernel before CUDA graph capture."""
+    if isinstance(k_nope, torch._subclasses.FakeTensor):
+        return
+    kv_tot, heads, qk_dim = k_out.shape
+    d_rope = k_rope.shape[1]
+    d_nope = qk_dim - d_rope
+    if kv_tot == 0 or heads == 0:
+        return
+    compiled = warmup_triton(
+        _pack_swa_unabsorbed_k_kernel,
+        (
+            k_nope,
+            k_rope,
+            k_out,
+            k_nope.stride(0),
+            k_rope.stride(0),
+            k_out.stride(0),
+            k_out.stride(1),
+            d_nope,
+            d_rope,
+        ),
+        (kv_tot, heads),
+        num_warps=4,
+    )
+    compiled._init_handles()
+
+
+@torch.library.custom_op("flare::swa_pack_unabsorbed_k", mutates_args=("k_out",))
+def pack_swa_unabsorbed_k(
+    k_nope: torch.Tensor,
+    k_rope: torch.Tensor,
+    k_out: torch.Tensor,
+) -> None:
+    """Concatenate per-head expanded K-NoPE and broadcast shared K-RoPE into contiguous ``[KV, H, D_qk]``."""
+    kv_tot, heads, qk_dim = k_out.shape
+    d_rope = k_rope.shape[1]
+    d_nope = qk_dim - d_rope
+    if kv_tot == 0 or heads == 0:
+        return
+    _pack_swa_unabsorbed_k_kernel[(kv_tot, heads)](
+        k_nope,
+        k_rope,
+        k_out,
+        k_nope.stride(0),
+        k_rope.stride(0),
+        k_out.stride(0),
+        k_out.stride(1),
+        D_NOPE=d_nope,
+        D_ROPE=d_rope,
+        num_warps=4,
+    )
+
+
+@pack_swa_unabsorbed_k.register_fake
+def _fake_pack_swa_unabsorbed_k(k_nope, k_rope, k_out):
+    pass
+
+
 def _validate_swa_operands(
     query: torch.Tensor,
     window: torch.Tensor,

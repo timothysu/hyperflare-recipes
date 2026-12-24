@@ -31,7 +31,7 @@ from hyperflare_recipes.components.rms_norm import PreparedRMSNorm
 from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tuning import declare
 
-from .config import HIDDEN_SIZE, dense_activation_mode
+from .config import HIDDEN_SIZE, dense_activation_mode, prefill_dense_activation_mode
 
 
 @dataclass(frozen=True)
@@ -82,7 +82,7 @@ class PreparedDenseMLP:
     """Layer-0 dense SwiGLU FFN closed with ``post_fc2_norm``."""
 
     def __init__(self, weights, source: torch.Tensor, scratch: MoEScratch, *, eps: float,
-                 session, name: str, workspace, apply_post_norm: bool = True):
+                 session, name: str, workspace, mode: str = "decode", apply_post_norm: bool = True):
         self.mlp = PreparedMLP(
             source,
             weights.mlp,
@@ -93,7 +93,7 @@ class PreparedDenseMLP:
             name=f"{name}.mlp",
             workspace=workspace,
             round_silu=False,
-            activation_mode=dense_activation_mode(session),
+            activation_mode=prefill_dense_activation_mode(session, mode=mode, weight=weights.mlp.gate_up),
         ).functional(session=session)
         self.post_norm = (
             PreparedRMSNorm(
@@ -250,6 +250,7 @@ class PreparedLatentMoE:
                 activation_mode=dense_mode,
             )
         use_a4_prefill = (mode == "prefill") and weights.experts_a4_prefill
+        a4_terms = weights.experts_a4_prefill_terms if use_a4_prefill else None
         self.experts = PreparedRoutedExperts(
             scratch.latent_in,
             weights.experts,
@@ -261,6 +262,7 @@ class PreparedLatentMoE:
             workspace=workspace,
             router_plan=self.router.plan,
             a4_prefill=use_a4_prefill,
+            a4_prefill_terms=a4_terms,
             reserve_sms=0,
         )
         self.up_proj = prepare_projection(
@@ -323,6 +325,7 @@ class PreparedLatentMoE:
                         "latent_dim": int(scratch.latent_in.shape[-1]),
                         "dense_mode": str(dense_mode),
                         "a4_prefill": bool(use_a4_prefill),
+                        "a4_prefill_terms": a4_terms,
                         "has_num_valid_tokens": self._has_num_valid_tokens,
                         "apply_combine_norm": self.combine_norm is not None,
                         "experts_format": weight_format_signature(weights.experts),

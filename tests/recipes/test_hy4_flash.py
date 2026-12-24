@@ -1342,3 +1342,52 @@ def test_dfly21_fuse012_and_logit_correction_cpu_contract():
         low = F.linear(F.silu(g) * u, lc_dn_w) * slot_scale[step].to(torch.bfloat16)
         expected = base_logits + F.linear(low, lc_out_w)
         assert torch.equal(actual, expected)
+
+
+def test_prefill_optimization_cli_flags_and_weight_budget(tmp_path):
+    from dataclasses import replace
+    from ignition.cli import parse_args, preparation
+    from ignition.cli.config import Configuration
+    from ignition.parameters import ParameterContext
+    from hyperflare_recipes.recipes import recipes
+    from hyperflare_recipes.recipes.hy4_flash.bootstrap import PreparationConfig
+    from hyperflare_recipes.recipes.hy4_flash.recipe import _mxfp8_swa_kv_b_weight_savings
+
+    cfg_path = tmp_path / "flare.toml"
+    cfg_path.write_text("")
+    configuration = Configuration.load(cfg_path)
+    model = resolve("hy4-flash-nvfp4")
+
+    def _resolve(flags: list[str]):
+        args = parse_args(["export", "hy4-flash-nvfp4", "--gpus", "0", *flags], recipes=recipes())
+        return preparation.resolve_parameters(model, args, configuration)
+
+    default_params = _resolve([])
+    assert default_params.swa_kv_quantization.swa_kv_quantization is None
+    assert default_params.expert_prefill.expert_prefill_terms == 2
+
+    fast_params = _resolve(["--swa-kv-quantization", "mxfp8", "--expert-prefill-terms", "1"])
+    assert fast_params.swa_kv_quantization.swa_kv_quantization == "mxfp8"
+    assert fast_params.expert_prefill.expert_prefill_terms == 1
+
+    base_bytes = 90_000_000_000
+    saved = _mxfp8_swa_kv_b_weight_savings()
+    assert 400_000_000 < saved < 450_000_000
+    ctx = ParameterContext()
+    assert fast_params.adjust_weights_bytes(base_bytes, ctx) == base_bytes - saved
+
+    base = RECIPE.parameters
+    with pytest.raises(ValueError, match="SWA kv_b quantization"):
+        PreparationConfig(
+            parameters=replace(
+                base,
+                swa_kv_quantization=replace(base.swa_kv_quantization, swa_kv_quantization="fp8"),
+            )
+        )
+    with pytest.raises(ValueError, match="expert prefill terms"):
+        PreparationConfig(
+            parameters=replace(
+                base,
+                expert_prefill=replace(base.expert_prefill, expert_prefill_terms=3),
+            )
+        )
