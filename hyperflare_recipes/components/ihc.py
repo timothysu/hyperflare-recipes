@@ -90,16 +90,19 @@ def _residual(S, Branch, Shared, Post, Gain, Updated, t, T: tl.constexpr,
              ADD: tl.constexpr, BS: tl.constexpr, SS: tl.constexpr):
     col = tl.arange(0, BLOCK)
     idx = tl.arange(0, triton.next_power_of_2(4 * D))
-    x = tl.load(S + t * 4 * D + idx, (t < T) & (idx < 4 * D), 0).to(tl.float32)
     if ENTRY:
-        b = tl.load(Branch + t * BS + col, (t < T) & (col < D), 0).to(tl.float32)
+        # Prior four-stream tensor and branch outputs are dead after the residual merge.
+        x = tl.load(S + t * 4 * D + idx, (t < T) & (idx < 4 * D), 0, eviction_policy="evict_first").to(tl.float32)
+        b = tl.load(Branch + t * BS + col, (t < T) & (col < D), 0, eviction_policy="evict_first").to(tl.float32)
         if ADD:
-            b = (b + tl.load(Shared + t * SS + col, (t < T) & (col < D), 0).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
+            b = (b + tl.load(Shared + t * SS + col, (t < T) & (col < D), 0, eviction_policy="evict_first").to(tl.float32)).to(tl.bfloat16).to(tl.float32)
         w = tl.load(Gain + col, (t < T) & (col < D), 0).to(tl.float32)
         b = (b * _grouped_inv(b, D, EPS) * w).to(tl.bfloat16).to(tl.float32)
         ps = tl.load(Post + t * 4 + idx // D, (t < T) & (idx < 4 * D), 0)
         x = (x + ps * tl.gather(b, idx % D, 0)).to(tl.bfloat16).to(tl.float32)
         tl.store(Updated + t * 4 * D + idx, x, (t < T) & (idx < 4 * D))
+    else:
+        x = tl.load(S + t * 4 * D + idx, (t < T) & (idx < 4 * D), 0).to(tl.float32)
     return x
 
 
@@ -187,7 +190,11 @@ def _collapse(S, Stats, Mix, Base, Scale, Gain, Posts, Out, D: tl.constexpr,
         logit = mix * inv * tl.load(Scale + s // 4) + tl.load(Base + s)
         gate = tl.div_rn(1., 1. + libdevice.exp(-logit))
         if s < 4:
-            values = tl.load(S + (t * 4 + s) * D + col, col < D, 0).to(tl.float32)
+            if PARTS:
+                # Prefill streams exceed L2 before the next IHC boundary after Attention/MoE.
+                values = tl.load(S + (t * 4 + s) * D + col, col < D, 0, eviction_policy="evict_first").to(tl.float32)
+            else:
+                values = tl.load(S + (t * 4 + s) * D + col, col < D, 0).to(tl.float32)
             accum += (gate + HC_EPS) * values
         else:
             tl.store(Posts + t * 4 + s - 4, MAG * gate + HC_EPS)

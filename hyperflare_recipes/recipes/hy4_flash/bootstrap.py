@@ -677,6 +677,18 @@ def prepare_rank(
     try:
         with phase(progress, "Prepare and tune kernels") as stage, transient_storage_context(core_storage):
             tuning = session.tune(show_progress=progress is not None, console=stage.console)
+        from hyperflare_recipes.components.expert_overlap import (
+            has_shared_expert_schedule_targets,
+            tune_shared_expert_schedules,
+        )
+        from hyperflare_recipes.components.pdl_compile import pdl_compile_options
+
+        if config.compile_decoder and has_shared_expert_schedule_targets(session):
+            with phase(progress, "Tune shared-expert overlap"), transient_storage_context(core_storage):
+                tuning["shared_expert_schedules"] = tune_shared_expert_schedules(
+                    session, coordinator=None, cache_root=config.kernel_cache,
+                )
+            torch.cuda.empty_cache()
         stream = torch.cuda.Stream(device=device)
         graph_pool = torch.cuda.graph_pool_handle() if core_storage is None else core_storage.graph_pool.id
         if speculation is not None:
@@ -702,6 +714,7 @@ def prepare_rank(
             materialize=materialize,
             warmup_storage=core_storage,
             compile_kinds=_COMPILED_KINDS,
+            compile_options=pdl_compile_options(device),
         )
     except BaseException:
         if grammar_delivery is not None:

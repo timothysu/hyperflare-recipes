@@ -29,8 +29,10 @@ from .config import (
 )
 from .pool import INDEX_PAGE_RECORDS, PAGE_TOKENS
 
-# Bound per-launch prefill indexer workspace while amortizing selection kernels.
-INDEXER_QUERY_ROWS = 512
+# Bound per-launch prefill indexer score workspace (~512 MiB at 1M context) while cutting
+# selector launches 4x over 512-row slicing.
+INDEXER_QUERY_ROWS = 2048
+INDEXER_PREFILL_RECORDS_PER_CALL = 65536
 PHYSICAL_WIDTH = GROUP_TOPK * INDEX_KPOOL + (INDEX_KPOOL - 1)  # 2051
 
 
@@ -252,6 +254,9 @@ class PreparedCompressedIndexer:
         self.deferred = mode == "verify"
         tokens = source.shape[0]
         device = source.device
+        self.single_request_prefill = (
+            mode == "prefill" and metadata.starts.numel() == 1 and tokens >= INDEX_KPOOL
+        )
         self.index_cache = pool.index_cache(layer)
         self.pending_keys_region = pool.region(f"layer{layer}.pending_keys")
         self.pending_pos_region = pool.region(f"layer{layer}.pending_group_pos")
@@ -339,6 +344,7 @@ class PreparedCompressedIndexer:
                 session=session,
                 name=f"{name}.select" if e - s == tokens else f"{name}.select{s}",
                 workspace=workspace,
+                prefill_records_per_call=INDEXER_PREFILL_RECORDS_PER_CALL if mode == "prefill" else None,
                 topk=GROUP_TOPK,
                 scores=scratch.prior_scores[s:e],
                 head_weight_scale=None,
@@ -430,31 +436,63 @@ class PreparedCompressedIndexer:
         rope_pos3 = _expand_3d_positions(rotary_positions(m))  # [T, 3]
 
         # 2. Assemble 4-token groups for any token that closes a group (pos % 4 == 3).
-        k_slots = []
-        group_pos = pending_pos[req]
-        for slot_in_group in range(INDEX_KPOOL):
-            delta = (INDEX_KPOOL - 1) - slot_in_group  # 3, 2, 1, 0
-            if delta == 0:
-                k_slots.append(token_keys)
-            else:
-                in_batch = local_off >= delta
-                src_idx = (t_idx - delta).clamp(0, tokens - 1)
-                k_slot = torch.where(in_batch[:, None], token_keys[src_idx], pending_keys[req, slot_in_group])
-                k_slots.append(k_slot)
-                if slot_in_group == 0:
-                    group_pos = torch.where(in_batch[:, None], rope_pos3[src_idx], pending_pos[req])
+        # In single-request prefill, positions advance sequentially by +1 per token so at most
+        # ceil(tokens / 4) strided slots can complete a group, eliminating 75% of FP32 pooling
+        # and M-RoPE work without dynamic shapes.
+        if self.single_request_prefill:
+            q_begin = m.query_start_loc[0].long()
+            first_off = (INDEX_KPOOL - 1 - (m.starts[0].clamp_min(0) & (INDEX_KPOOL - 1))) & (INDEX_KPOOL - 1)
+            group_cap = (tokens + INDEX_KPOOL - 1) // INDEX_KPOOL
+            raw_c_idx = q_begin + first_off + torch.arange(group_cap, dtype=torch.int64, device=device) * INDEX_KPOOL
+            in_range = raw_c_idx < tokens
+            c_idx = raw_c_idx.clamp(0, tokens - 1)
+            c_local_off = c_idx - q_begin
+            c_pos = torch.where(in_range, pos[c_idx], -1)
+            c_live = c_pos >= 0
+            c_safe_pos = c_pos.clamp_min(0)
+            c_req = req[c_idx]
+            k_slots = []
+            group_pos = pending_pos[c_req]
+            for slot_in_group in range(INDEX_KPOOL):
+                delta = (INDEX_KPOOL - 1) - slot_in_group  # 3, 2, 1, 0
+                if delta == 0:
+                    k_slots.append(token_keys[c_idx])
+                else:
+                    in_batch = c_local_off >= delta
+                    src_idx = (c_idx - delta).clamp(0, tokens - 1)
+                    k_slot = torch.where(in_batch[:, None], token_keys[src_idx], pending_keys[c_req, slot_in_group])
+                    k_slots.append(k_slot)
+                    if slot_in_group == 0:
+                        group_pos = torch.where(in_batch[:, None], rope_pos3[src_idx], pending_pos[c_req])
+        else:
+            c_live = live
+            c_safe_pos = safe_pos
+            c_req = req
+            k_slots = []
+            group_pos = pending_pos[req]
+            for slot_in_group in range(INDEX_KPOOL):
+                delta = (INDEX_KPOOL - 1) - slot_in_group  # 3, 2, 1, 0
+                if delta == 0:
+                    k_slots.append(token_keys)
+                else:
+                    in_batch = local_off >= delta
+                    src_idx = (t_idx - delta).clamp(0, tokens - 1)
+                    k_slot = torch.where(in_batch[:, None], token_keys[src_idx], pending_keys[req, slot_in_group])
+                    k_slots.append(k_slot)
+                    if slot_in_group == 0:
+                        group_pos = torch.where(in_batch[:, None], rope_pos3[src_idx], pending_pos[req])
 
         # FP32 softmax-gated pooling matching HYV4FlashCompressedIndexer.pool_groups.
-        grouped = torch.stack(k_slots, dim=1).float()  # [T, 4, 128]
+        grouped = torch.stack(k_slots, dim=1).float()  # [G, 4, 128]
         if self.key_vg_projection is not None:
             values, gates_raw = F.linear(grouped, self.key_vg_projection).chunk(2, dim=-1)
         else:
             values = F.linear(grouped, self.key_value_projection)
             gates_raw = F.linear(grouped, self.key_gate_projection)
         gates = gates_raw + self.intra_group_ape[None, :, :]
-        pooled = (values * gates.softmax(dim=1)).sum(dim=1)  # [T, 128] FP32
+        pooled = (values * gates.softmax(dim=1)).sum(dim=1)  # [G, 128] FP32
         inv_rms = torch.rsqrt(pooled.square().mean(dim=-1, keepdim=True) + self.eps)
-        group_keys = (pooled * inv_rms * self.key_norm.float()).to(dtype)  # [T, 128] BF16
+        group_keys = (pooled * inv_rms * self.key_norm.float()).to(dtype)  # [G, 128] BF16
 
         # Apply trailing-64 interleaved 3D M-RoPE at each group's first token position.
         nope_dim = INDEX_HEAD_DIM - QK_ROPE_HEAD_DIM
@@ -463,10 +501,14 @@ class PreparedCompressedIndexer:
         k_rot = self.rotary.apply(k_rot, g_cos, g_sin)
         rotated_keys = torch.cat((k_pass, k_rot), dim=-1).contiguous()
 
-        completes = live & ((safe_pos & 3) == 3)
-        page_col = (safe_pos // PAGE_TOKENS).clamp(0, m.page_table.shape[1] - 1)
-        pages = m.page_table[req, page_col].long()
-        group_slots = torch.where(completes & (pages >= 0), pages * INDEX_PAGE_RECORDS + (safe_pos % PAGE_TOKENS) // INDEX_KPOOL, -1)
+        completes = c_live & ((c_safe_pos & 3) == 3)
+        page_col = (c_safe_pos // PAGE_TOKENS).clamp(0, m.page_table.shape[1] - 1)
+        pages = m.page_table[c_req, page_col].long()
+        group_slots = torch.where(
+            completes & (pages >= 0),
+            pages * INDEX_PAGE_RECORDS + (c_safe_pos % PAGE_TOKENS) // INDEX_KPOOL,
+            -1,
+        )
         write_fp8_index_keys(rotated_keys, group_slots, self.index_cache, hadamard=False, power_of_two=False)
 
         pending_record = (token_keys, rope_pos3, pending_keys, pending_pos)

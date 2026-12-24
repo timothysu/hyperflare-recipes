@@ -9,11 +9,26 @@ from dataclasses import dataclass
 
 import torch
 
-from hyperflare_recipes.components.expert_overlap import ConcurrentSharedExpert
+from hyperflare_recipes.components.expert_overlap import (
+    SHARED_EXPERT_SCHEDULE_SERIAL,
+    ConcurrentSharedExpert,
+    SharedExpertScheduleTrial,
+    bind_shared_expert_schedule,
+    build_moe_schedule_trial,
+    child_plans_digest,
+    collect_shared_expert_schedule_plans,
+    default_shared_expert_schedule,
+    make_shared_expert_schedule_key,
+    register_shared_expert_schedule_target,
+    schedule_launch_order,
+    session_autotune_enabled,
+    weight_format_signature,
+)
 from hyperflare_recipes.components.linear import QuantizedProjection, UnquantizedProjection, prepare_projection
 from hyperflare_recipes.components.mlp import MLPScratch, PreparedMLP
 from hyperflare_recipes.components.moe import PreparedRoutedExperts, PreparedRouter, RouterScratch
 from hyperflare_recipes.components.rms_norm import PreparedRMSNorm
+from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tuning import declare
 
 from .config import HIDDEN_SIZE, dense_activation_mode
@@ -126,7 +141,10 @@ class PreparedLatentMoE:
         )
         from b12x.gemm.blockscaled import MXFP8LinearWeight
 
-        use_concurrent = mode in ("decode", "verify") and source.shape[0] <= 2 and workspace.overlap
+        self._tokens = int(source.shape[0])
+        self._device = source.device
+        self._mode = mode
+        self._has_num_valid_tokens = num_valid_tokens is not None
         dense_mode = dense_activation_mode(session)
         self._shared_encoded = (
             mode == "prefill"
@@ -134,6 +152,17 @@ class PreparedLatentMoE:
             and dense_mode == "quantized"
             and isinstance(weights.down_proj, MXFP8LinearWeight)
             and isinstance(weights.shared.gate_up, MXFP8LinearWeight)
+        )
+        autotune_overlap = session_autotune_enabled(session)
+        overlap_eligible = (
+            not self._shared_encoded
+            and isinstance(workspace, ScratchArena)
+            and workspace.overlap
+            and (
+                source.shape[0] <= 256
+                if autotune_overlap
+                else (mode in ("decode", "verify") and source.shape[0] <= 64)
+            )
         )
         if self._shared_encoded:
             from b12x.norm.hyperconnection import api as hyperconnection
@@ -220,6 +249,7 @@ class PreparedLatentMoE:
                 round_silu=False,
                 activation_mode=dense_mode,
             )
+        use_a4_prefill = (mode == "prefill") and weights.experts_a4_prefill
         self.experts = PreparedRoutedExperts(
             scratch.latent_in,
             weights.experts,
@@ -230,8 +260,8 @@ class PreparedLatentMoE:
             name=f"{name}.experts",
             workspace=workspace,
             router_plan=self.router.plan,
-            a4_prefill=(mode == "prefill") and weights.experts_a4_prefill,
-            reserve_sms=16 if use_concurrent else 0,
+            a4_prefill=use_a4_prefill,
+            reserve_sms=0,
         )
         self.up_proj = prepare_projection(
             scratch.latent_out,
@@ -242,21 +272,9 @@ class PreparedLatentMoE:
             workspace=workspace,
             activation_mode=dense_mode,
         )
+        self._overlap_owner = None
         self.concurrent_shared = None
-        if use_concurrent:
-            self.concurrent_shared = ConcurrentSharedExpert(
-                self.shared,
-                parallel_plans=(
-                    self.router_proj.plan,
-                    self.router.plan,
-                    self.down_proj.plan,
-                    self.experts.plan,
-                    self.up_proj.plan,
-                ),
-                session=session,
-                workspace=workspace,
-                defer_launch=False,
-            )
+        self.shared_expert_schedule = SHARED_EXPERT_SCHEDULE_SERIAL
         self.combine_norm = (
             PreparedRMSNorm(
                 scratch.combined,
@@ -269,6 +287,66 @@ class PreparedLatentMoE:
             if apply_combine_norm
             else None
         )
+        if overlap_eligible:
+            default_overlap = mode in ("decode", "verify") and source.shape[0] <= 64
+            default_defer = 1 < source.shape[0] <= 8
+            default_schedule = default_shared_expert_schedule(
+                overlap=default_overlap,
+                defer_launch=default_defer,
+            )
+            self._overlap_owner = ConcurrentSharedExpert(
+                self.shared,
+                parallel_plans=(
+                    self.router_proj.plan,
+                    self.router.plan,
+                    self.down_proj.plan,
+                    self.experts.plan,
+                    self.up_proj.plan,
+                ),
+                session=session,
+                workspace=workspace,
+                defer_launch=default_defer,
+            )
+            bind_shared_expert_schedule(
+                self, default_schedule, release_unused_owner=not autotune_overlap
+            )
+            if autotune_overlap:
+                schedule_key = make_shared_expert_schedule_key(
+                    hidden=HIDDEN_SIZE,
+                    sh_intermediate=int(scratch.shared_mlp.intermediate.shape[-1]),
+                    routed_signature={
+                        "recipe": "hy4_flash",
+                        "cls": "PreparedLatentMoE",
+                        "mode": str(mode),
+                        "num_experts": int(scratch.router_logits.shape[-1]),
+                        "top_k": int(scratch.router.ids.shape[-1]),
+                        "latent_dim": int(scratch.latent_in.shape[-1]),
+                        "dense_mode": str(dense_mode),
+                        "a4_prefill": bool(use_a4_prefill),
+                        "has_num_valid_tokens": self._has_num_valid_tokens,
+                        "apply_combine_norm": self.combine_norm is not None,
+                        "experts_format": weight_format_signature(weights.experts),
+                        "down_proj_format": weight_format_signature(weights.down_proj),
+                        "up_proj_format": weight_format_signature(weights.up_proj),
+                        "shared_gate_up_format": weight_format_signature(
+                            getattr(weights.shared, "gate_up", None)
+                        ),
+                        "shared_down_format": weight_format_signature(
+                            getattr(weights.shared, "down", None)
+                        ),
+                        "router_dtype": str(weights.router.dtype),
+                    },
+                    rows=self._tokens,
+                    device=self._device,
+                )
+                register_shared_expert_schedule_target(
+                    session,
+                    key=schedule_key,
+                    default_schedule=default_schedule,
+                    make_trial=self._build_schedule_trial,
+                    apply_schedule=self.apply_shared_expert_schedule,
+                    plan_signature=self._schedule_plan_digest,
+                )
 
         self.router_proj.functional(session=session)
         self.router.functional(session=session)
@@ -278,11 +356,76 @@ class PreparedLatentMoE:
         if self._shared_encoded:
             self.shared_gate_up.functional(session=session)
             self.shared_down.functional(session=session)
-        elif self.concurrent_shared is None:
-            self.shared.functional(session=session)
         else:
-            self.concurrent_shared.functional(session=session)
-            self.shared = None
+            self.shared.functional(session=session)
+            if self._overlap_owner is not None:
+                self._overlap_owner.functional(session=session)
+            elif self.concurrent_shared is not None:
+                self.concurrent_shared.functional(session=session)
+
+    def apply_shared_expert_schedule(self, schedule: str) -> None:
+        """Bind the selected shared-expert schedule before forward compilation."""
+        bind_shared_expert_schedule(self, schedule)
+
+    def _run_schedule(self, x: torch.Tensor, *, schedule: str, num_valid_tokens: torch.Tensor | None = None):
+        launch_order = schedule_launch_order(schedule)
+        if launch_order is None:
+            overlap = None
+        else:
+            overlap = self._overlap_owner
+            if overlap is None:
+                raise ValueError(
+                    f"cannot run overlapped shared-expert schedule {schedule!r} without an active overlap owner"
+                )
+        pending = None if overlap is None else overlap.start(x, launch_order=launch_order)
+        router_logits = self.router_proj(x)
+        route = (
+            self.router(router_logits, num_valid_tokens=num_valid_tokens)
+            if self._has_num_valid_tokens
+            else self.router(router_logits)
+        )
+        latent = self.down_proj(x)
+        routed_latent = self.experts(
+            latent,
+            route.ids,
+            route.weights,
+            router_logits=router_logits,
+            selected_logits=route.selected_logits,
+        )
+        routed = self.up_proj(routed_latent)
+        shared = (
+            self.shared(x)
+            if pending is None
+            else overlap.finish(pending, routed, launch_order=launch_order)
+        )
+        if self.combine_norm is None:
+            return torch.add(routed, shared)
+        return self.combine_norm(routed + shared)
+
+    def _schedule_plans(self) -> tuple[tuple[str, object], ...]:
+        return collect_shared_expert_schedule_plans(
+            router_projection=self.router_proj,
+            router_role="router",
+            router=self.router,
+            experts=self.experts,
+            shared=self.shared,
+            extra_projections=(("down_proj", self.down_proj), ("up_proj", self.up_proj)),
+        )
+
+    def _schedule_plan_digest(self) -> str:
+        return child_plans_digest(self._schedule_plans())
+
+    def _build_schedule_trial(self) -> SharedExpertScheduleTrial:
+        return build_moe_schedule_trial(
+            self,
+            tokens=self._tokens,
+            hidden=HIDDEN_SIZE,
+            device=self._device,
+            plans=self._schedule_plans(),
+            has_num_valid_tokens=self._has_num_valid_tokens,
+            live_arg_name="num_valid_tokens",
+            signature_kind="prefill" if self._mode == "prefill" else "decode",
+        )
 
     def __call__(self, x: torch.Tensor, *, num_valid_tokens: torch.Tensor | None = None):
         pending = None if self.concurrent_shared is None else self.concurrent_shared.start(x)

@@ -27,7 +27,7 @@ from hyperflare_recipes.components.speculation import (
 )
 from ignition.components.state import gather_rows, save_hidden
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
-from ignition.preparation.tuning import register_finalizer
+from ignition.preparation.tuning import declare, register_finalizer
 
 from .attention import MLA_SCALE, QK_HEAD_DIM, split_kv_b_weights
 from .config import (
@@ -580,6 +580,42 @@ class PreparedDFlyDraft:
             name=f"{name}.final_norm",
         ).functional()
 
+        self.corr_act_plan = None
+        self._corr_inter_shape = tuple(self.scratch.corr_inter.shape)
+        if self.enable_hidden_correction or self.enable_logit_correction:
+            from b12x.norm.hyperconnection import api as hyperconnection
+            from b12x.preparation import PreparedCall
+
+            corr_gate_up_buf = self.scratch.corr_gate_up
+            corr_inter_buf = self.scratch.corr_inter
+            self.corr_act_plan = hyperconnection.plan(
+                hyperconnection.Caps(
+                    device=device,
+                    max_tokens=batch,
+                    hidden_size=corr_inter_buf.shape[1],
+                    streams=1,
+                    lowrank=1,
+                    dtype=corr_gate_up_buf.dtype,
+                ),
+                invocation={"operation": "swiglu", "limit": float("inf"), "round_silu": False},
+            )
+            declare(
+                session,
+                (
+                    self.corr_act_plan.request(
+                        name=f"{name}.corr.activation",
+                        prepare_call=lambda state: PreparedCall(
+                            run=lambda: state.launch(
+                                corr_gate_up_buf,
+                                corr_inter_buf,
+                                limit=float("inf"),
+                                round_silu=False,
+                            )
+                        ),
+                    ),
+                ),
+            )
+
         self.hc_hidden_norm = self.hc_embed_norm = self.hc_gate_up = self.hc_down = None
         if self.enable_hidden_correction:
             # Hidden correction (DFly2.0): hidden + down(silu(gate(cat)) * up(cat))
@@ -770,12 +806,14 @@ class PreparedDFlyDraft:
         """Apply DFly2.1 low-rank logit correction conditioned on ``prev_tokens`` and ``slot_scale[step]``."""
         prev_embed = self.step_embed(token_ids=prev_tokens.clamp(0, VOCABULARY - 1)).to(slot_hidden.dtype)
         combined = torch.cat((self.lc_hidden_norm(slot_hidden), self.lc_embed_norm(prev_embed)), dim=-1).contiguous()
-        gate, up = self.lc_gate_up(combined).chunk(2, dim=-1)
-        low = self.lc_down((F.silu(gate) * up).contiguous())
+        gu = self.lc_gate_up(combined)
+        inter = torch.empty(self._corr_inter_shape, dtype=combined.dtype, device=combined.device)
+        torch.ops.b12x.hyperconnection_swiglu(gu, inter, float("inf"), False, self.corr_act_plan.handle)
+        low = self.lc_down(inter)
         if self.lc_slot_scale is not None:
             low = (low * self.lc_slot_scale[step].to(low.dtype)).contiguous()
         delta = self.lc_out_proj(low)
-        return base_logits + delta.to(base_logits.dtype)
+        return base_logits + (delta if delta.dtype == base_logits.dtype else delta.to(base_logits.dtype))
 
     def step_logits(self, slot_hidden: torch.Tensor, prev_tokens: torch.Tensor) -> torch.Tensor:
         """Apply DFly2.0 hidden correction conditioned on ``prev_tokens`` and project through shared lm_head."""
@@ -783,8 +821,10 @@ class PreparedDFlyDraft:
             return self.head(slot_hidden)
         prev_embed = self.step_embed(token_ids=prev_tokens.clamp(0, VOCABULARY - 1)).to(slot_hidden.dtype)
         combined = torch.cat((self.hc_hidden_norm(slot_hidden), self.hc_embed_norm(prev_embed)), dim=-1).contiguous()
-        gate, up = self.hc_gate_up(combined).chunk(2, dim=-1)
-        corrected = slot_hidden + self.hc_down((F.silu(gate) * up).contiguous())
+        gu = self.hc_gate_up(combined)
+        inter = torch.empty(self._corr_inter_shape, dtype=combined.dtype, device=combined.device)
+        torch.ops.b12x.hyperconnection_swiglu(gu, inter, float("inf"), False, self.corr_act_plan.handle)
+        corrected = slot_hidden + self.hc_down(inter)
         return self.head(corrected)
 
 

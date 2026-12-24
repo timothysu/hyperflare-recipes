@@ -19,8 +19,16 @@ from hyperflare_recipes.components.linear import (
 )
 from hyperflare_recipes.components.paged_batch import rotary_positions
 from hyperflare_recipes.components.rms_norm import PreparedRMSNorm
-from hyperflare_recipes.components.sparse_mla import PreparedSparseMLA
-from hyperflare_recipes.components.swa_mla_prefill import PreparedSwaMlaPrefill, commit_swa_ring
+from hyperflare_recipes.components.sparse_mla import (
+    PreparedGlmNsaLatentCacheWriter,
+    PreparedSparseMLA,
+)
+from hyperflare_recipes.components.swa_mla_prefill import (
+    PreparedSwaMlaPrefill,
+    commit_swa_ring,
+    stage_swa_ring,
+    warmup_stage_swa_ring,
+)
 from ignition.components.state import scatter_rows
 from ignition.preparation.persistent import persistent_copy
 
@@ -60,24 +68,19 @@ def _projection_out_features(weight) -> int:
 
 
 def prepare_swa_plan(metadata, stage_len: int, max_query_tokens: int) -> tuple:
-    """Precompute shared SWA-512 direct-staging and ring-commit indices once per forward."""
+    """Precompute shared SWA-512 cache lengths and ring-commit slots once per forward."""
+    del stage_len
     m = metadata
     tokens = m.positions.numel()
     device = m.positions.device
     hist_len = m.starts.clamp(0, SWA_WINDOW - 1)  # [R]
-    hist_start = (m.starts - hist_len).clamp_min(0)  # [R]
-    offsets = torch.arange(stage_len, dtype=torch.int64, device=device)[None, :]
-    ring_idx = (hist_start[:, None] + offsets) % SWA_WINDOW  # [R, stage_len]
-    is_hist = offsets < hist_len[:, None]  # [R, stage_len]
-    src_idx = (m.query_start_loc[:-1, None].long() + offsets - hist_len[:, None]).clamp(0, tokens - 1)
-    valid_stage = (m.lengths[:, None] > 0) & (offsets < hist_len[:, None] + m.lengths[:, None])
     cache_seqlens = torch.where(m.lengths > 0, hist_len + m.lengths.long(), 0).to(torch.int32)
     live = m.positions >= 0
     t_idx = torch.arange(tokens, dtype=torch.int64, device=device)
     req = m.requests.long()
     local_off = t_idx - m.query_start_loc[:-1].long()[req]
     ring_write_slots = req * (SWA_WINDOW + max_query_tokens) + SWA_WINDOW + local_off
-    return (ring_idx, is_hist, src_idx, valid_stage, cache_seqlens, live, ring_write_slots)
+    return (cache_seqlens, live, ring_write_slots)
 
 
 def prepare_sparse_slots(metadata) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -392,6 +395,15 @@ class PreparedSparseAttention:
             examples=examples,
         )
 
+        self.cache_writer = PreparedGlmNsaLatentCacheWriter(
+            scratch.kv_nope,
+            scratch.projected_fused[: tokens * QK_ROPE_HEAD_DIM].view(tokens, QK_ROPE_HEAD_DIM),
+            self.cache,
+            torch.full((tokens,), -1, dtype=torch.int64, device=device),
+            session=session,
+            name=f"{name}.cache_write",
+        ).functional(session=session)
+
         self.sink = weights["sink"]  # [32] FP32
         self.fused_sink = mode in ("decode", "verify")
         max_kv_rows = max(self.cache.shape[0], 4 * (max_cache_pages or 0)) * 64
@@ -433,6 +445,7 @@ class PreparedSparseAttention:
 
     def rebind_pages(self) -> None:
         self.cache = self.pool.latent_cache(self.layer)
+        self.cache_writer.rebind_cache(self.cache)
         self.attention.rebind_cache(self.cache)
         self.indexer.rebind_pages()
 
@@ -473,15 +486,13 @@ class PreparedSparseAttention:
             cos, sin = cos_sin
         k_rope = self.rotary.apply(k_rope_raw, cos, sin)
 
-        # Pack and scatter 656-byte GLM_NSA records into paged latent storage before allocating Q.
+        # Pack and write 656-byte GLM_NSA records directly into paged latent storage.
         if sparse_slots is None:
             live, token_slots, visible = prepare_sparse_slots(m)
         else:
             live, token_slots, visible = sparse_slots
-        packed = pack_glm_nsa_records(kv_nope, k_rope)
+        self.cache_writer(kv_nope, k_rope.contiguous(), token_slots, cache=self.cache)
         del kv_nope, k_rope
-        scatter_rows(packed, token_slots, self.cache.view(-1, SPARSE_RECORD_BYTES), token_slots >= 0, allow_zero=True)
-        del packed
 
         q_raw = self.q_b(q_resid).view(tokens, SPARSE_HEADS, QK_HEAD_DIM)
         q_nope, q_rope = q_raw.split((QK_NOPE_HEAD_DIM, QK_ROPE_HEAD_DIM), dim=-1)
@@ -509,24 +520,35 @@ class PreparedSparseAttention:
             head_weights_raw=head_weights_raw,
         )
         del q_resid
-        if self.fused_sink:
-            attended = self.attention(q_absorbed, physical, visible, selected_lengths, cache=self.cache)
+        if self.fused_sink and not self.quantized_kv_b:
+            expanded = self.attention.attend_and_expand(
+                q_absorbed,
+                physical,
+                visible,
+                selected_lengths,
+                self.value_expansion.weight,
+                cache=self.cache,
+            ).reshape(tokens, -1)
+            del q_absorbed
         else:
-            attended, lse = self.attention(q_absorbed, physical, visible, selected_lengths, cache=self.cache)
-            # Apply exact post-hoc learnable attention sink in FP32 after converting base-2 LSE.
-            sink_scale = torch.sigmoid(lse * math.log(2.0) - self.sink[None, :]).unsqueeze(-1)
-            attended = (attended.float() * sink_scale).to(dtype)
-            attended = torch.where(live[:, None, None], attended, 0)
-        del q_absorbed
+            if self.fused_sink:
+                attended = self.attention(q_absorbed, physical, visible, selected_lengths, cache=self.cache)
+            else:
+                attended, lse = self.attention(q_absorbed, physical, visible, selected_lengths, cache=self.cache)
+                # Apply exact post-hoc learnable attention sink in FP32 after converting base-2 LSE.
+                sink_scale = torch.sigmoid(lse * math.log(2.0) - self.sink[None, :]).unsqueeze(-1)
+                attended = (attended.float() * sink_scale).to(dtype)
+                attended = torch.where(live[:, None, None], attended, 0)
+            del q_absorbed
 
-        if self.quantized_kv_b:
-            expanded = self.value_expansion(attended.transpose(0, 1).contiguous()).transpose(0, 1).reshape(tokens, -1)
-            del attended
-        else:
-            expanded_buf = torch.empty((tokens, SPARSE_HEADS, V_HEAD_DIM), dtype=dtype, device=source.device)
-            self.value_expansion(attended.transpose(0, 1), output=expanded_buf.transpose(0, 1))
-            del attended
-            expanded = expanded_buf.view(tokens, -1)
+            if self.quantized_kv_b:
+                expanded = self.value_expansion(attended.transpose(0, 1).contiguous()).transpose(0, 1).reshape(tokens, -1)
+                del attended
+            else:
+                expanded_buf = torch.empty((tokens, SPARSE_HEADS, V_HEAD_DIM), dtype=dtype, device=source.device)
+                self.value_expansion(attended.transpose(0, 1), output=expanded_buf.transpose(0, 1))
+                del attended
+                expanded = expanded_buf.view(tokens, -1)
 
         if gate is None:
             gate = self.gate_proj(source)
@@ -732,6 +754,17 @@ class PreparedSlidingAttention:
                 name=f"{name}.attention",
             ).functional(session=session)
         else:
+            kv_decl = scratch.projected_fused[: tokens * SWA_RECORD_WIDTH].view(tokens, SWA_RECORD_WIDTH)
+            warmup_stage_swa_ring(
+                self.window,
+                kv_decl,
+                scratch.swa_staged,
+                metadata.state_rows,
+                metadata.starts,
+                metadata.query_start_loc,
+                metadata.lengths,
+                SWA_WINDOW,
+            )
             staged_pages = scratch.swa_staged.view(rows * self.pages_per_row, SWA_PAGE_SIZE, SWA_RECORD_WIDTH)
             caps = dense_mla.Caps(
                 device=device,
@@ -820,21 +853,26 @@ class PreparedSlidingAttention:
             attended = self.attention(q_absorbed, kv_record, m, window=self.window)
             live = ring_write_slots = None
         else:
-            # Stage up to 511 prior ring tokens plus this step's KV records directly into
-            # chronological order in one fused pass without full-ring scratch copies.
+            # Stage up to 511 prior ring tokens (evict_first) plus this step's KV records directly into
+            # chronological order in one fused Triton pass without intermediate copies.
             if swa_plan is None:
-                ring_idx, is_hist, src_idx, valid_stage, cache_seqlens, live, ring_write_slots = prepare_swa_plan(
+                cache_seqlens, live, ring_write_slots = prepare_swa_plan(
                     m, self.stage_len, self.max_query_tokens
                 )
             else:
-                ring_idx, is_hist, src_idx, valid_stage, cache_seqlens, live, ring_write_slots = swa_plan
+                cache_seqlens, live, ring_write_slots = swa_plan
 
-            previous = self.window[m.state_rows[:, None], ring_idx]
-            staged = torch.where(
-                valid_stage.unsqueeze(-1),
-                torch.where(is_hist.unsqueeze(-1), previous, kv_record[src_idx]),
-                0,
-            ).contiguous()
+            staged = torch.empty((rows, self.stage_len, SWA_RECORD_WIDTH), dtype=dtype, device=source.device)
+            stage_swa_ring(
+                self.window,
+                kv_record,
+                staged,
+                m.state_rows,
+                m.starts,
+                m.query_start_loc,
+                m.lengths,
+                SWA_WINDOW,
+            )
             staged_pages = staged.view(rows * self.pages_per_row, SWA_PAGE_SIZE, SWA_RECORD_WIDTH)
             attended, lse = self.attention(
                 q_absorbed,
@@ -853,7 +891,7 @@ class PreparedSlidingAttention:
             # Active tokens are packed contiguously at the front of kv_record, so decode and verify must
             # both scatter by request-indexed ring_write_slots rather than copying by row index.
             if ring_write_slots is None:
-                _, _, _, _, _, live, ring_write_slots = prepare_swa_plan(
+                _, live, ring_write_slots = prepare_swa_plan(
                     m, swa_stage_tokens(self.max_query_tokens), self.max_query_tokens
                 )
             wc_bf16 = window_cache.view(torch.bfloat16).view(

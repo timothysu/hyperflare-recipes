@@ -370,6 +370,7 @@ _REVIEWED: dict[str, dict[str, int]] = {
         "_declare_mrope_plan:plan": 1,
         "PreparedGlm54MLA:self._absorb_key_plan": 1,
     },
+    "recipes.hy4_flash.dfly": {"PreparedDFlyDraft:self.corr_act_plan": 1},
     "recipes.hy4_flash.indexer": {"PreparedCompressedIndexer:self.expand_plan": 1},
     "recipes.hy4_flash.moe": {"PreparedLatentMoE:self.shared_act_plan": 1},
     "recipes.kimi3.kda": {"PreparedKDA:self.fused_plan": 1},

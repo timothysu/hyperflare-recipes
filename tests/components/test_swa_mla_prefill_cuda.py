@@ -483,3 +483,49 @@ def test_sliding_attention_fused_gate_strided_norms_and_skip_post_norm_cuda(tmp_
             win_normed[:tokens].float().norm().item(), 1e-6
         )
         assert ring_rel < 5e-3
+
+
+@torch.no_grad()
+def test_stage_swa_ring_matches_reference_and_zeroes_inactive():
+    """Fused Triton stage_swa_ring matches chronological ring staging bit-for-bit across wrap-around and inactive rows."""
+    from hyperflare_recipes.components.swa_mla_prefill import stage_swa_ring, warmup_stage_swa_ring
+
+    device = torch.device("cuda:0")
+    window_size = 512
+    record_width = 576
+    rows = 5
+    max_q = 8
+    stage_len = 576
+    tokens = 24
+
+    gen = torch.Generator(device=device).manual_seed(20261224)
+    window = torch.randn((rows + 2, window_size, record_width), dtype=torch.bfloat16, device=device, generator=gen)
+    kv_record = torch.randn((tokens, record_width), dtype=torch.bfloat16, device=device, generator=gen)
+    # Cover: wrap-around (>512), start=0, partial history (<511), inactive length=0, inactive state_row=0.
+    state_rows = torch.tensor([1, 2, 3, 4, 0], dtype=torch.int64, device=device)
+    starts = torch.tensor([600, 0, 17, 128, 300], dtype=torch.int64, device=device)
+    lengths = torch.tensor([8, 5, 3, 0, 4], dtype=torch.int32, device=device)
+    query_start_loc = torch.tensor([0, 8, 13, 16, 16, 20], dtype=torch.int32, device=device)
+
+    staged = torch.full((rows, stage_len, record_width), -9.0, dtype=torch.bfloat16, device=device)
+    warmup_stage_swa_ring(window, kv_record, staged, state_rows, starts, query_start_loc, lengths, window_size)
+    stage_swa_ring(window, kv_record, staged, state_rows, starts, query_start_loc, lengths, window_size)
+    torch.cuda.synchronize(device)
+
+    # Exact PyTorch reference matching prior two-copy staging semantics.
+    expected = torch.zeros((rows, stage_len, record_width), dtype=torch.bfloat16, device=device)
+    for r in range(rows):
+        sr = int(state_rows[r].item())
+        length = int(lengths[r].item())
+        if sr <= 0 or length <= 0:
+            continue
+        start = int(starts[r].item())
+        hist_len = min(max(start, 0), window_size - 1)
+        hist_start = max(0, start - hist_len)
+        q_base = int(query_start_loc[r].item())
+        for j in range(hist_len):
+            expected[r, j] = window[sr, (hist_start + j) % window_size]
+        for j in range(length):
+            expected[r, hist_len + j] = kv_record[q_base + j]
+
+    assert torch.equal(staged, expected)

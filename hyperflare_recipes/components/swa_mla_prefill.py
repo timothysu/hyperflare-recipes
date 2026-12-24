@@ -114,8 +114,15 @@ def _swa_mla_prefill_kernel(
         k_mask = offs_n < ring_end
         ring_i = (hist_start_mod + offs_n) % WINDOW
         w_ptrs = w_row_base + ring_i[:, None] * stride_wt
-        k_nope = tl.load(w_ptrs + offs_d_nope[None, :], mask=k_mask[:, None], other=0.0)
-        k_rope = tl.load(w_ptrs + (D_NOPE + offs_d_rope[None, :]), mask=k_mask[:, None], other=0.0)
+        k_nope = tl.load(
+            w_ptrs + offs_d_nope[None, :], mask=k_mask[:, None], other=0.0, eviction_policy="evict_first"
+        )
+        k_rope = tl.load(
+            w_ptrs + (D_NOPE + offs_d_rope[None, :]),
+            mask=k_mask[:, None],
+            other=0.0,
+            eviction_policy="evict_first",
+        )
         qk = tl.dot(q_nope, tl.trans(k_nope))
         qk = tl.dot(q_rope, tl.trans(k_rope), qk) * qk_scale
         valid = (
@@ -300,8 +307,71 @@ def _commit_swa_ring_kernel(
 
     cols = tl.arange(0, BLOCK_D)
     mask = keep & (cols < RECORD_WIDTH)
-    vals = tl.load(KV_PTR + src_row * stride_kt + cols, mask=mask, other=0.0)
-    tl.store(WIN_PTR + state_row * stride_wr + ring_slot * stride_wt + cols, vals, mask=mask)
+    vals = tl.load(KV_PTR + src_row * stride_kt + cols, mask=mask, other=0.0, eviction_policy="evict_first")
+    tl.store(
+        WIN_PTR + state_row * stride_wr + ring_slot * stride_wt + cols,
+        vals,
+        mask=mask,
+        eviction_policy="evict_first",
+    )
+
+
+@triton.jit
+def _stage_swa_ring_kernel(
+    WIN_PTR,
+    KV_PTR,
+    STAGED_PTR,
+    STATE_ROW_PTR,
+    START_PTR,
+    QSL_PTR,
+    LEN_PTR,
+    stride_wr,
+    stride_wt,
+    stride_kt,
+    stride_dr,
+    stride_dt,
+    stride_sr,
+    stride_st,
+    stride_qsl,
+    stride_len,
+    TOTAL_TOKENS: tl.constexpr,
+    WINDOW: tl.constexpr,
+    RECORD_WIDTH: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    j = tl.program_id(0).to(tl.int64)
+    req = tl.program_id(1).to(tl.int64)
+
+    length = tl.load(LEN_PTR + req * stride_len).to(tl.int64)
+    start = tl.load(START_PTR + req * stride_st).to(tl.int64)
+    state_row = tl.load(STATE_ROW_PTR + req * stride_sr).to(tl.int64)
+    q_base = tl.load(QSL_PTR + req * stride_qsl).to(tl.int64)
+
+    hist_len = tl.minimum(tl.maximum(start, 0), WINDOW - 1)
+    hist_start = tl.maximum(0, start - hist_len)
+    cols = tl.arange(0, BLOCK_D)
+    col_mask = cols < RECORD_WIDTH
+    live_req = (length > 0) & (state_row > 0)
+
+    if j < hist_len:
+        ring_slot = (hist_start + j) % WINDOW
+        load_mask = live_req & col_mask
+        vals = tl.load(
+            WIN_PTR + state_row * stride_wr + ring_slot * stride_wt + cols,
+            mask=load_mask,
+            other=0.0,
+            eviction_policy="evict_first",
+        )
+    else:
+        new_off = j - hist_len
+        src_row = q_base + new_off
+        load_mask = live_req & (new_off < length) & (src_row >= 0) & (src_row < TOTAL_TOKENS) & col_mask
+        vals = tl.load(
+            KV_PTR + src_row * stride_kt + cols,
+            mask=load_mask,
+            other=0.0,
+        )
+    tl.store(STAGED_PTR + req * stride_dr + j * stride_dt + cols, vals, mask=col_mask)
 
 
 def _launch_swa_mla_prefill(
@@ -471,6 +541,108 @@ def _fake_commit_swa_ring(
     query_start_loc,
     positions,
     counts,
+    window_size,
+):
+    pass
+
+
+def warmup_stage_swa_ring(
+    window: torch.Tensor,
+    kv_record: torch.Tensor,
+    staged: torch.Tensor,
+    state_rows: torch.Tensor,
+    starts: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    lengths: torch.Tensor,
+    window_size: int,
+) -> None:
+    """Warm up the fused SWA ring-staging Triton kernel before CUDA graph capture."""
+    if isinstance(window, torch._subclasses.FakeTensor):
+        return
+    tokens, record_width = kv_record.shape
+    rows, stage_len, _ = staged.shape
+    if tokens == 0 or rows == 0 or stage_len == 0:
+        return
+    compiled = warmup_triton(
+        _stage_swa_ring_kernel,
+        (
+            window,
+            kv_record,
+            staged,
+            state_rows,
+            starts,
+            query_start_loc,
+            lengths,
+            window.stride(0),
+            window.stride(1),
+            kv_record.stride(0),
+            staged.stride(0),
+            staged.stride(1),
+            state_rows.stride(0),
+            starts.stride(0),
+            query_start_loc.stride(0),
+            lengths.stride(0),
+            tokens,
+            window_size,
+            record_width,
+            triton.next_power_of_2(record_width),
+        ),
+        (stage_len, rows),
+        num_warps=4,
+    )
+    compiled._init_handles()
+
+
+@torch.library.custom_op("flare::swa_ring_stage", mutates_args=("staged",))
+def stage_swa_ring(
+    window: torch.Tensor,
+    kv_record: torch.Tensor,
+    staged: torch.Tensor,
+    state_rows: torch.Tensor,
+    starts: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    lengths: torch.Tensor,
+    window_size: int,
+) -> None:
+    """Stage chronological prior ring history (evict_first) and current KV records into ``staged``."""
+    tokens, record_width = kv_record.shape
+    rows, stage_len, _ = staged.shape
+    if tokens == 0 or rows == 0 or stage_len == 0:
+        return
+    _stage_swa_ring_kernel[(stage_len, rows)](
+        window,
+        kv_record,
+        staged,
+        state_rows,
+        starts,
+        query_start_loc,
+        lengths,
+        window.stride(0),
+        window.stride(1),
+        kv_record.stride(0),
+        staged.stride(0),
+        staged.stride(1),
+        state_rows.stride(0),
+        starts.stride(0),
+        query_start_loc.stride(0),
+        lengths.stride(0),
+        TOTAL_TOKENS=tokens,
+        WINDOW=window_size,
+        RECORD_WIDTH=record_width,
+        BLOCK_D=triton.next_power_of_2(record_width),
+        num_warps=4,
+    )
+
+
+@stage_swa_ring.register_fake
+def _fake_stage_swa_ring(
+    window,
+    kv_record,
+    staged,
+    state_rows,
+    starts,
+    query_start_loc,
+    lengths,
     window_size,
 ):
     pass
