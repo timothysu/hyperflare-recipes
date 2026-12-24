@@ -158,8 +158,16 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.online_mxfp8.effective_scope
 
     @property
+    def lm_head_quantization(self) -> str | None:
+        return self.parameters.lm_head_quantization.lm_head_quantization
+
+    @property
     def draft_head_quantization(self) -> str | None:
         return self.parameters.draft_quantization.draft_head_quantization
+
+    @property
+    def draft_body_quantization(self) -> str | None:
+        return self.parameters.draft_quantization.draft_body_quantization
 
     def __post_init__(self):
         if not isinstance(self.parameters, Hy4FlashParameters):
@@ -170,18 +178,30 @@ class PreparationConfig(BasePreparationConfig):
             or self.speculative_fixed_width == 1
         ):
             raise ValueError("--mtp-only requires enabled learned speculation with positive draft depth")
+        if self.lm_head_quantization not in (None, "bf12"):
+            raise ValueError("Hy4-flash lm_head quantization must be omitted or 'bf12'")
         if self.draft_head_quantization not in (None, "nvfp4", "mxfp8"):
             raise ValueError("Hy4-flash draft head quantization must be omitted, 'nvfp4', or 'mxfp8'")
+        if self.draft_body_quantization not in (None, "bf12", "mxfp8"):
+            raise ValueError("Hy4-flash draft body quantization must be omitted, 'bf12', or 'mxfp8'")
         if self.draft_head_quantization is not None and (
             not self.dfly or max(self.speculative_widths, default=1) <= 1
         ):
             raise ValueError("--draft-head-quantization requires enabled learned speculation with positive draft depth")
+        if self.draft_body_quantization is not None and (
+            not self.dfly or max(self.speculative_widths, default=1) <= 1
+        ):
+            raise ValueError("--draft-body-quantization requires enabled learned speculation with positive draft depth")
         if self.online_mxfp8_scope not in ("all", "draft", "draft-head"):
             raise ValueError("Hy4-flash online MXFP8 scope must be 'all', 'draft', or 'draft-head'")
         if self.parameters.online_mxfp8.scope not in (None, "all", "draft", "draft-head"):
             raise ValueError("Hy4-flash online MXFP8 scope must be 'all', 'draft', or 'draft-head'")
         if self.parameters.online_mxfp8.scope not in (None, "all") and not self.online_mxfp8:
             raise ValueError("--online-mxfp8-scope requires --online-mxfp8")
+        if self.lm_head_quantization == "bf12" and self.online_mxfp8 and self.online_mxfp8_scope in ("all", "draft-head"):
+            raise ValueError("--lm-head-quantization bf12 conflicts with --online-mxfp8-scope " + self.online_mxfp8_scope)
+        if self.draft_body_quantization == "bf12" and self.online_mxfp8:
+            raise ValueError("--draft-body-quantization bf12 conflicts with --online-mxfp8")
         if len(self.devices) != 1 or any(type(d) is not int or d < 0 for d in self.devices):
             raise ValueError("Hy4-flash preparation requires a single CUDA device (TP=1)")
         if self.expert_scale_compression not in (None, "csf"):
@@ -272,7 +292,9 @@ def prepare_rank(
             dfly=config.dfly,
             vision=not config.language_model_only,
             expert_scale_compression=config.expert_scale_compression,
+            lm_head_quantization=config.lm_head_quantization,
             draft_head_quantization=config.draft_head_quantization,
+            draft_body_quantization=config.draft_body_quantization,
             online_mxfp8=config.online_mxfp8,
             online_mxfp8_scope=config.online_mxfp8_scope,
         )
@@ -362,8 +384,12 @@ def prepare_rank(
             readiness_interval=len(tables.specs) if grammar_readiness else None,
             shard=shard,
         )
+        from hyperflare_recipes.components.bf12_csr import is_bf12_csr_weight
+
         target_logits_dtype = (
-            torch.bfloat16 if not isinstance(weights.head, torch.Tensor) else torch.float32
+            torch.float32
+            if (isinstance(weights.head, torch.Tensor) or is_bf12_csr_weight(weights.head))
+            else torch.bfloat16
         )
         identity_payload = {
             "config": json.loads((metadata_path / "config.json").read_text()),
@@ -374,6 +400,10 @@ def prepare_rank(
             "draft_head_quantization": config.draft_head_quantization,
             "experts_a4_prefill": False,
         }
+        if config.lm_head_quantization is not None:
+            identity_payload["lm_head_quantization"] = config.lm_head_quantization
+        if config.draft_body_quantization is not None:
+            identity_payload["draft_body_quantization"] = config.draft_body_quantization
         if config.online_mxfp8:
             identity_payload["online_mxfp8"] = True
             if config.online_mxfp8_scope != "all":

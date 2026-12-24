@@ -126,14 +126,27 @@ class ModelWeights:
         dfly: bool = True,
         vision: bool = True,
         expert_scale_compression: str | None = "csf",
+        lm_head_quantization: str | None = None,
         draft_head_quantization: str | None = None,
+        draft_body_quantization: str | None = None,
         online_mxfp8: bool = False,
         online_mxfp8_scope: str = "all",
     ) -> ModelWeights:
+        if lm_head_quantization not in (None, "bf12"):
+            raise ValueError("Hy4-flash lm_head quantization must be None or 'bf12'")
         if draft_head_quantization not in (None, "nvfp4", "mxfp8"):
             raise ValueError("Hy4-flash draft head quantization must be None, 'nvfp4', or 'mxfp8'")
+        if draft_body_quantization not in (None, "bf12", "mxfp8"):
+            raise ValueError("Hy4-flash draft body quantization must be None, 'bf12', or 'mxfp8'")
         if online_mxfp8_scope not in ("all", "draft", "draft-head"):
             raise ValueError("Hy4-flash online MXFP8 scope must be 'all', 'draft', or 'draft-head'")
+        if lm_head_quantization == "bf12" and online_mxfp8 and online_mxfp8_scope in ("all", "draft-head"):
+            raise ValueError(
+                "Hy4-flash lm_head_quantization='bf12' conflicts with online_mxfp8_scope="
+                f"{online_mxfp8_scope!r}"
+            )
+        if draft_body_quantization == "bf12" and online_mxfp8:
+            raise ValueError("Hy4-flash draft_body_quantization='bf12' conflicts with online_mxfp8")
         config = ModelConfig.load(manifest.metadata_path, manifest=manifest)
         if dfly:
             if config.draft is None or not any(k.startswith("model.dfly_layers.") for k in manifest.tensors):
@@ -158,15 +171,18 @@ class ModelWeights:
             dfly=load_dfly,
             vision=load_vision,
             expert_scale_compression=expert_scale_compression,
+            draft_body_quantization=draft_body_quantization,
             online_mxfp8=online_mxfp8,
             online_mxfp8_scope=online_mxfp8_scope,
         ) as loader:
-            quantize_head = online_mxfp8 and online_mxfp8_scope in ("all", "draft-head")
+            quantize_head_mxfp8 = online_mxfp8 and online_mxfp8_scope in ("all", "draft-head")
+            quantize_head_bf12 = lm_head_quantization == "bf12"
+            temp_head = quantize_head_mxfp8 or quantize_head_bf12
             embedding, norm = loader.load_tensors(("model.embed_tokens.weight", "model.norm.weight"))
             head_bf16 = loader.load_padded_tensor(
                 "lm_head.weight",
                 rows=shard.padded_partition(VOCABULARY, alignment=64),
-                temporary=quantize_head,
+                temporary=temp_head,
             )
             hc_head = {
                 "fn": loader.load_tensor("model.hc_head.hc_head_fn", dtype=torch.float32),
@@ -175,15 +191,22 @@ class ModelWeights:
             }
             layers = tuple(loader.load_layer(i) for i in range(config.layers))
             draft = loader.load_dfly() if load_dfly else None
-            head: object = mxfp8_draft_head(head_bf16) if quantize_head else head_bf16
+            if quantize_head_bf12:
+                from hyperflare_recipes.components.bf12_csr import pack_bf12_csr_head
+
+                head: object = pack_bf12_csr_head(head_bf16)
+            elif quantize_head_mxfp8:
+                head = mxfp8_draft_head(head_bf16)
+            else:
+                head = head_bf16
             if draft is not None and draft_head_quantization is not None:
-                if quantize_head and draft_head_quantization == "mxfp8":
+                if quantize_head_mxfp8 and draft_head_quantization == "mxfp8":
                     draft_head = head
                 else:
                     converters = {"nvfp4": nvfp4_draft_head, "mxfp8": mxfp8_draft_head}
                     draft_head = converters[draft_head_quantization](head_bf16)
                 draft = replace(draft, draft_head=draft_head)
-            if quantize_head:
+            if temp_head:
                 del head_bf16
             vis = loader.load_vision() if load_vision else None
             scale_scratch = loader.scale_scratch
@@ -216,6 +239,7 @@ class Hy4WeightLoader(DirectWeightLoader):
         dfly: bool = True,
         vision: bool = True,
         expert_scale_compression: str | None = "csf",
+        draft_body_quantization: str | None = None,
         online_mxfp8: bool = False,
         online_mxfp8_scope: str = "all",
     ):
@@ -223,6 +247,8 @@ class Hy4WeightLoader(DirectWeightLoader):
             raise ValueError("Hy4-flash recipe requires TP=1")
         if expert_scale_compression not in (None, "csf"):
             raise ValueError("Hy4-flash expert scale compression must be None or 'csf'")
+        if draft_body_quantization not in (None, "bf12", "mxfp8"):
+            raise ValueError("Hy4-flash draft body quantization must be None, 'bf12', or 'mxfp8'")
         if online_mxfp8_scope not in ("all", "draft", "draft-head"):
             raise ValueError("Hy4-flash online MXFP8 scope must be 'all', 'draft', or 'draft-head'")
         self.config = config
@@ -230,6 +256,7 @@ class Hy4WeightLoader(DirectWeightLoader):
         self.dfly = dfly
         self.vision = vision
         self.expert_scale_compression = expert_scale_compression
+        self.draft_body_quantization = draft_body_quantization
         self.online_mxfp8 = bool(online_mxfp8)
         self.online_mxfp8_scope = online_mxfp8_scope
         self._expert_scale_scratch: tuple[torch.Tensor, torch.Tensor] | None = None
@@ -241,7 +268,11 @@ class Hy4WeightLoader(DirectWeightLoader):
 
     @property
     def _quantize_draft_dense(self) -> bool:
-        return self.online_mxfp8
+        return self.online_mxfp8 or self.draft_body_quantization == "mxfp8"
+
+    @property
+    def _pack_draft_bf12(self) -> bool:
+        return self.draft_body_quantization == "bf12"
 
     def _load_mxfp8_mixed_group(self, prefixes: Sequence[str]):
         """Pack BF16 (quantized online) and stored MXFP8 rows into one MXFP8 weight without requantizing stored MXFP8."""
@@ -312,10 +343,19 @@ class Hy4WeightLoader(DirectWeightLoader):
             out_features=total_rows,
         )
 
-    def _load_opt_mxfp8(self, prefix: str, *, allow: bool):
+    def _load_opt_mxfp8(self, prefix: str, *, allow: bool, bf12: bool = False):
         fmt = self.linear_format(prefix)
         if fmt == "mxfp8":
             return self._load_mxfp8_mixed_group((prefix,))
+        if bf12 and fmt == "bfloat16":
+            src = self._sources[f"{prefix}.weight"]
+            if src.ndim == 2 and src.shape[0] % 16 == 0 and src.shape[1] % 128 == 0:
+                from hyperflare_recipes.components.bf12_csr import pack_bf12_csr_head
+
+                weight = self.load_linear(prefix, temporary=True)
+                packed = pack_bf12_csr_head(weight)
+                del weight
+                return packed
         if allow and fmt == "bfloat16":
             src = self._sources[f"{prefix}.weight"]
             if src.ndim == 2 and src.shape[1] % 32 == 0 and src.shape[0] % 8 == 0:
@@ -323,11 +363,25 @@ class Hy4WeightLoader(DirectWeightLoader):
                 return quantize_bf16_linear_as_mxfp8(weight, retain_scale_rows=False)
         return self.load_linear(prefix)
 
-    def _load_opt_mxfp8_group(self, prefixes: Sequence[str], *, allow: bool):
+    def _load_opt_mxfp8_group(self, prefixes: Sequence[str], *, allow: bool, bf12: bool = False):
         prefixes = tuple(prefixes)
         formats = tuple(self.linear_format(p) for p in prefixes)
         if all(f == "mxfp8" for f in formats):
             return self._load_mxfp8_mixed_group(prefixes)
+        if bf12 and all(f == "bfloat16" for f in formats):
+            cols = int(self._sources[f"{prefixes[0]}.weight"].shape[1])
+            rows = sum(int(self._sources[f"{p}.weight"].shape[0]) for p in prefixes)
+            if (
+                rows % 16 == 0
+                and cols % 128 == 0
+                and all(int(self._sources[f"{p}.weight"].shape[1]) == cols for p in prefixes)
+            ):
+                from hyperflare_recipes.components.bf12_csr import pack_bf12_csr_head
+
+                weight = self.load_linear_group(prefixes, temporary=True)
+                packed = pack_bf12_csr_head(weight)
+                del weight
+                return packed
         if allow and all(f in ("bfloat16", "mxfp8") for f in formats):
             cols = int(self._sources[f"{prefixes[0]}.weight"].shape[1])
             rows = sum(int(self._sources[f"{p}.weight"].shape[0]) for p in prefixes)
@@ -382,6 +436,7 @@ class Hy4WeightLoader(DirectWeightLoader):
         fuse_gate: bool = False,
         indexer_prefix: str | None = None,
         allow_mxfp8: bool = False,
+        allow_bf12: bool = False,
         require_post_proj_norm: bool = True,
     ) -> dict:
         group = [f"{prefix}.q_a_proj", f"{prefix}.kv_a_proj_with_mqa"]
@@ -412,13 +467,13 @@ class Hy4WeightLoader(DirectWeightLoader):
             else None
         )
         return {
-            "qkv_a": self._load_opt_mxfp8_group(tuple(group), allow=allow_mxfp8),
-            "q_b": self._load_opt_mxfp8(f"{prefix}.q_b_proj", allow=allow_mxfp8),
+            "qkv_a": self._load_opt_mxfp8_group(tuple(group), allow=allow_mxfp8, bf12=allow_bf12),
+            "q_b": self._load_opt_mxfp8(f"{prefix}.q_b_proj", allow=allow_mxfp8, bf12=allow_bf12),
             "kv_b": self.load_linear(f"{prefix}.kv_b_proj"),
-            "gate": None if fused_gate else self._load_opt_mxfp8(f"{prefix}.linear_gate", allow=allow_mxfp8),
+            "gate": None if fused_gate else self._load_opt_mxfp8(f"{prefix}.linear_gate", allow=allow_mxfp8, bf12=allow_bf12),
             "fused_gate": fused_gate,
             "fused_indexer_projs": fused_indexer,
-            "o_proj": self._load_opt_mxfp8(f"{prefix}.o_proj", allow=allow_mxfp8),
+            "o_proj": self._load_opt_mxfp8(f"{prefix}.o_proj", allow=allow_mxfp8, bf12=allow_bf12),
             "q_norm": self.load_tensor(f"{prefix}.q_a_layernorm.weight"),
             "kv_norm": self.load_tensor(f"{prefix}.kv_a_layernorm.weight"),
             "post_proj_norm": post_proj_norm,
@@ -595,17 +650,19 @@ class Hy4WeightLoader(DirectWeightLoader):
         assert draft_cfg is not None
         dp = "model.dfly_layers"
         allow = self._quantize_draft_dense
+        bf12 = self._pack_draft_bf12
         layers = tuple(
             DFlyLayerWeights(
                 attention=self._load_attention(
                     f"{dp}.{i}.self_attn",
                     fuse_gate=True,
                     allow_mxfp8=allow,
+                    allow_bf12=bf12,
                     require_post_proj_norm=draft_cfg.attn_post_proj_norm,
                 ),
                 mlp=MLPWeights(
-                    self._load_opt_mxfp8_group((f"{dp}.{i}.mlp.gate_proj", f"{dp}.{i}.mlp.up_proj"), allow=allow),
-                    self._load_opt_mxfp8(f"{dp}.{i}.mlp.down_proj", allow=allow),
+                    self._load_opt_mxfp8_group((f"{dp}.{i}.mlp.gate_proj", f"{dp}.{i}.mlp.up_proj"), allow=allow, bf12=bf12),
+                    self._load_opt_mxfp8(f"{dp}.{i}.mlp.down_proj", allow=allow, bf12=bf12),
                 ),
                 input_norm=self.load_tensor(f"{dp}.{i}.input_layernorm.weight"),
                 post_attn_norm=self.load_tensor(f"{dp}.{i}.post_attention_layernorm.weight"),
@@ -629,8 +686,9 @@ class Hy4WeightLoader(DirectWeightLoader):
             hc_gate_up = self._load_opt_mxfp8_group(
                 (f"{dp}.hidden_correction.gate_proj", f"{dp}.hidden_correction.up_proj"),
                 allow=allow,
+                bf12=bf12,
             )
-            hc_down = self._load_opt_mxfp8(f"{dp}.hidden_correction.down_proj", allow=allow)
+            hc_down = self._load_opt_mxfp8(f"{dp}.hidden_correction.down_proj", allow=allow, bf12=bf12)
         lc_hidden_norm = lc_embed_norm = lc_gate_up = lc_down = lc_out_proj = lc_slot_scale = None
         if draft_cfg.enable_logit_correction:
             lc_hidden_norm = self.load_tensor(f"{dp}.logit_correction.hidden_norm.weight")
@@ -638,9 +696,10 @@ class Hy4WeightLoader(DirectWeightLoader):
             lc_gate_up = self._load_opt_mxfp8_group(
                 (f"{dp}.logit_correction.gate_proj", f"{dp}.logit_correction.up_proj"),
                 allow=allow,
+                bf12=bf12,
             )
-            lc_down = self._load_opt_mxfp8(f"{dp}.logit_correction.down_proj", allow=allow)
-            lc_out_proj = self._load_opt_mxfp8(f"{dp}.logit_correction.out_proj", allow=allow)
+            lc_down = self._load_opt_mxfp8(f"{dp}.logit_correction.down_proj", allow=allow, bf12=bf12)
+            lc_out_proj = self._load_opt_mxfp8(f"{dp}.logit_correction.out_proj", allow=allow, bf12=bf12)
             slot_scale_key = f"{dp}.logit_correction.slot_scale"
             if slot_scale_key in self._sources:
                 lc_slot_scale = self.load_tensor(slot_scale_key)
@@ -671,7 +730,7 @@ class Hy4WeightLoader(DirectWeightLoader):
             final_norm=self.load_tensor(f"{dp}.final_norm.weight"),
             mtp_enorm=self.load_tensor(f"{dp}.mtp_fusion.enorm.weight"),
             mtp_hnorm=self.load_tensor(f"{dp}.mtp_fusion.hnorm.weight"),
-            mtp_eh_proj=self._load_opt_mxfp8(f"{dp}.mtp_fusion.eh_proj", allow=allow),
+            mtp_eh_proj=self._load_opt_mxfp8(f"{dp}.mtp_fusion.eh_proj", allow=allow, bf12=bf12),
             mtp_gate=self.load_tensor(f"{dp}.mtp_fusion.gate"),
             mtp_gate1=mtp_gate1,
             mtp_gate2=mtp_gate2,

@@ -8,6 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
+from typing import ClassVar
 
 from ignition.declaration import (
     Checkpoint,
@@ -16,11 +17,16 @@ from ignition.declaration import (
     Recipe,
     SamplingDefaults,
 )
+from ignition.errors import UsageError
 from ignition.parameters import (
+    ParameterContext,
+    ParameterGroup,
+    ParameterScope,
     PromptLogprobsParameters,
     RecipeParameters,
     SpeculationParameters,
     VisionParameters,
+    param,
 )
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
@@ -46,6 +52,44 @@ _VISION_BYTES = 933 << 20
 _VISION_SLOT_BYTES = 16384 * 3072 * 2
 
 
+def _bf12_lm_head_weight_savings(rows: int = 120832, hidden_size: int = 3072) -> int:
+    """Estimated resident VRAM saved by packing BF16 lm_head into bit-exact BF12 + CSR."""
+    bf16_bytes = rows * hidden_size * 2
+    bf12_bytes = (rows * hidden_size * 3) // 2 + (rows + 1) * 4 + (2 << 20)
+    return max(0, bf16_bytes - bf12_bytes)
+
+
+@dataclass(frozen=True)
+class LMHeadQuantizationParameters(ParameterGroup):
+    """Optional bit-exact BF12 + CSR packing for Hy4-flash vocabulary projection."""
+
+    default_group: ClassVar[str | None] = "advanced options"
+
+    lm_head_quantization: str | None = param(
+        None,
+        flag="--lm-head-quantization",
+        choices=("bf12",),
+        scope=ParameterScope.TARGET_WEIGHT,
+        default_label="checkpoint precision",
+        help="losslessly pack lm_head into bit-exact BF12 + CSR storage on SM120/SM121;"
+        " saves ~183 MiB and accelerates decode and speculative vocabulary projection",
+        status_label=lambda v: f"lm_head {v}" if v else None,
+    )
+
+    def validate(self, context: ParameterContext) -> None:
+        super().validate(context)
+        if self.lm_head_quantization == "bf12":
+            if any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
+                raise UsageError("--lm-head-quantization bf12 requires SM120 or SM121 GPUs")
+            root = context.root
+            online = None if root is None else getattr(root, "online_mxfp8", None)
+            if online is not None and online.enabled and online.effective_scope in ("all", "draft-head"):
+                raise UsageError(
+                    "--lm-head-quantization bf12 cannot be combined with --online-mxfp8-scope "
+                    f"{online.effective_scope!r}; use --online-mxfp8-scope draft or omit --online-mxfp8"
+                )
+
+
 @dataclass(frozen=True)
 class Hy4FlashParameters(RecipeParameters):
     """Preparation parameters for Hy4-flash."""
@@ -59,9 +103,31 @@ class Hy4FlashParameters(RecipeParameters):
         supported_scopes=("all", "draft", "draft-head"),
         inherit_dflash2_draft_body=False,
     )
+    lm_head_quantization: LMHeadQuantizationParameters = LMHeadQuantizationParameters()
     draft_quantization: DraftQuantizationParameters = DraftQuantizationParameters(
         draft_head_choices=("nvfp4", "mxfp8"),
+        draft_body_choices=("bf12", "mxfp8"),
+        draft_body_methods=("dfly2",),
+        default_method="dfly2",
     )
+
+    def validate(self, context: ParameterContext) -> None:
+        super().validate(context)
+        body_q = self.draft_quantization.draft_body_quantization
+        if body_q == "bf12":
+            if any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
+                raise UsageError("--draft-body-quantization bf12 requires SM120 or SM121 GPUs")
+            if self.online_mxfp8.enabled:
+                raise UsageError(
+                    "--draft-body-quantization bf12 cannot be combined with --online-mxfp8 "
+                    "(which quantizes draft dense projections to MXFP8)"
+                )
+
+    def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
+        weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
+        if self.lm_head_quantization.lm_head_quantization == "bf12":
+            weights_bytes -= _bf12_lm_head_weight_savings()
+        return weights_bytes
 
 
 def prepare(

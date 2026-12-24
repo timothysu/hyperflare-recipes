@@ -11,6 +11,11 @@ import torch
 import torch.nn.functional as F
 from b12x.attention import sparse_mla
 
+from hyperflare_recipes.components.bf12_csr import (
+    BF12CSRProjection,
+    is_bf12_csr_weight,
+    with_bf12_csr_compilation_variant,
+)
 from hyperflare_recipes.components.collectives import PreparedAllReduce
 from hyperflare_recipes.components.draft_sampling import PreparedDraftDistribution
 from hyperflare_recipes.components.embedding import PreparedEmbedding
@@ -43,6 +48,21 @@ from .config import (
 )
 from .pool import PAGE_TOKENS, SPARSE_RECORD_BYTES, SWA_RECORD_WIDTH
 from .rotary import InterleavedMRoPE
+
+
+def _prepare_dfly_projection(source, weight, output, *, session, name, workspace, activation_mode):
+    """Prepare a DFly2/2.1 bounded-M (M <= 64) projection, supporting bit-exact BF12 + CSR."""
+    if is_bf12_csr_weight(weight):
+        return BF12CSRProjection(source, weight, output, session=session, name=name)
+    return prepare_projection(
+        source,
+        weight,
+        output,
+        session=session,
+        name=name,
+        workspace=workspace,
+        activation_mode=activation_mode,
+    )
 
 
 def combine_three_way_lse(
@@ -223,7 +243,7 @@ class PreparedDFlyLayer:
         dense_mode = dense_activation_mode(session)
         self.fused_gate = bool(a.get("fused_gate", False))
         proj_buf = scratch.projected_fused if self.fused_gate else scratch.projected
-        self.qkv_a = prepare_projection(
+        self.qkv_a = _prepare_dfly_projection(
             scratch.normalized,
             a["qkv_a"],
             proj_buf,
@@ -248,7 +268,7 @@ class PreparedDFlyLayer:
             session=session,
             name=f"{name}.kv_norm",
         ).functional()
-        self.q_b = prepare_projection(
+        self.q_b = _prepare_dfly_projection(
             scratch.q_resid,
             a["q_b"],
             scratch.q_raw.view(tokens, -1),
@@ -282,7 +302,7 @@ class PreparedDFlyLayer:
         self.gate_proj = (
             None
             if self.fused_gate
-            else prepare_projection(
+            else _prepare_dfly_projection(
                 scratch.normalized,
                 a["gate"],
                 scratch.gate,
@@ -292,7 +312,7 @@ class PreparedDFlyLayer:
                 activation_mode=dense_mode,
             ).functional(session=session)
         )
-        self.o_proj = prepare_projection(
+        self.o_proj = _prepare_dfly_projection(
             scratch.expanded.view(tokens, -1),
             a["o_proj"],
             scratch.o_proj_out,
@@ -356,18 +376,81 @@ class PreparedDFlyLayer:
             session=session,
             name=f"{name}.post_attn_norm",
         ).functional()
-        self.mlp = PreparedMLP(
-            scratch.normalized,
-            weights.mlp,
-            scratch.mlp.gate_up,
-            scratch.mlp.intermediate,
-            scratch.mlp.output,
-            session=session,
-            name=f"{name}.mlp",
-            workspace=workspace,
-            round_silu=False,
-            activation_mode=dense_mode,
-        ).functional(session=session)
+        if is_bf12_csr_weight(weights.mlp.gate_up) or is_bf12_csr_weight(weights.mlp.down):
+            from b12x.norm.hyperconnection import api as hyperconnection
+            from b12x.preparation import PreparedCall
+
+            self.mlp = None
+            self.mlp_gate_up = _prepare_dfly_projection(
+                scratch.normalized,
+                weights.mlp.gate_up,
+                scratch.mlp.gate_up,
+                session=session,
+                name=f"{name}.mlp.gate_up",
+                workspace=workspace,
+                activation_mode=dense_mode,
+            ).functional(session=session)
+            self.mlp_down = _prepare_dfly_projection(
+                scratch.mlp.intermediate,
+                weights.mlp.down,
+                scratch.mlp.output,
+                session=session,
+                name=f"{name}.mlp.down",
+                workspace=workspace,
+                activation_mode=dense_mode,
+            ).functional(session=session)
+            mlp_gu_buf = scratch.mlp.gate_up
+            mlp_inter_buf = scratch.mlp.intermediate
+            self._mlp_inter_shape = tuple(mlp_inter_buf.shape)
+            self.mlp_act_plan = hyperconnection.plan(
+                hyperconnection.Caps(
+                    device=device,
+                    max_tokens=tokens,
+                    hidden_size=mlp_inter_buf.shape[1],
+                    streams=1,
+                    lowrank=1,
+                    dtype=mlp_gu_buf.dtype,
+                ),
+                invocation={"operation": "swiglu", "limit": float("inf"), "round_silu": False},
+            )
+            declare(
+                session,
+                (
+                    self.mlp_act_plan.request(
+                        name=f"{name}.mlp.activation",
+                        prepare_call=lambda state: PreparedCall(
+                            run=lambda: state.launch(
+                                mlp_gu_buf,
+                                mlp_inter_buf,
+                                limit=float("inf"),
+                                round_silu=False,
+                            )
+                        ),
+                    ),
+                ),
+            )
+        else:
+            self.mlp_gate_up = self.mlp_down = self.mlp_act_plan = None
+            self._mlp_inter_shape = ()
+            self.mlp = PreparedMLP(
+                scratch.normalized,
+                weights.mlp,
+                scratch.mlp.gate_up,
+                scratch.mlp.intermediate,
+                scratch.mlp.output,
+                session=session,
+                name=f"{name}.mlp",
+                workspace=workspace,
+                round_silu=False,
+                activation_mode=dense_mode,
+            ).functional(session=session)
+
+    def bf12_targets(self) -> tuple[object, ...]:
+        return tuple(
+            p
+            for p in (self.qkv_a, self.q_b, self.gate_proj, self.o_proj, self.mlp_gate_up, self.mlp_down)
+            if p is not None
+        )
 
     def rebind_pages(self) -> None:
         self.cache = self.pool.latent_cache(self.target_kv_layer)
@@ -438,7 +521,14 @@ class PreparedDFlyLayer:
         attn_proj = self.o_proj(gated)
         hidden = hidden + (attn_proj if self.post_proj_norm is None else self.post_proj_norm(attn_proj))
 
-        hidden = hidden + self.mlp(self.post_attn_norm(hidden))
+        normed_mlp = self.post_attn_norm(hidden)
+        if self.mlp is not None:
+            hidden = hidden + self.mlp(normed_mlp)
+        else:
+            gu = self.mlp_gate_up(normed_mlp)
+            inter = torch.empty(self._mlp_inter_shape, dtype=normed_mlp.dtype, device=normed_mlp.device)
+            torch.ops.b12x.hyperconnection_swiglu(gu, inter, float("inf"), False, self.mlp_act_plan.handle)
+            hidden = hidden + self.mlp_down(inter)
         return hidden
 
 
@@ -539,7 +629,7 @@ class PreparedDFlyDraft:
             name=f"{name}.mtp_hnorm",
         ).functional()
         dense_mode = dense_activation_mode(session)
-        self.mtp_eh_proj = prepare_projection(
+        self.mtp_eh_proj = _prepare_dfly_projection(
             self.scratch.mtp_concat,
             draft_w.mtp_eh_proj,
             self.scratch.mtp_fused,
@@ -635,7 +725,7 @@ class PreparedDFlyDraft:
                 session=session,
                 name=f"{name}.hc_enorm",
             ).functional()
-            self.hc_gate_up = prepare_projection(
+            self.hc_gate_up = _prepare_dfly_projection(
                 self.scratch.corr_concat,
                 draft_w.hc_gate_up,
                 self.scratch.corr_gate_up,
@@ -644,7 +734,7 @@ class PreparedDFlyDraft:
                 workspace=workspace,
                 activation_mode=dense_mode,
             ).functional(session=session)
-            self.hc_down = prepare_projection(
+            self.hc_down = _prepare_dfly_projection(
                 self.scratch.corr_inter,
                 draft_w.hc_down,
                 self.scratch.hc_out,
@@ -675,7 +765,7 @@ class PreparedDFlyDraft:
                 session=session,
                 name=f"{name}.lc_enorm",
             ).functional()
-            self.lc_gate_up = prepare_projection(
+            self.lc_gate_up = _prepare_dfly_projection(
                 self.scratch.corr_concat,
                 draft_w.lc_gate_up,
                 self.scratch.corr_gate_up,
@@ -684,7 +774,7 @@ class PreparedDFlyDraft:
                 workspace=workspace,
                 activation_mode=dense_mode,
             ).functional(session=session)
-            self.lc_down = prepare_projection(
+            self.lc_down = _prepare_dfly_projection(
                 self.scratch.corr_inter,
                 draft_w.lc_down,
                 self.scratch.lc_low,
@@ -693,7 +783,7 @@ class PreparedDFlyDraft:
                 workspace=workspace,
                 activation_mode=dense_mode,
             ).functional(session=session)
-            self.lc_out_proj = prepare_projection(
+            self.lc_out_proj = _prepare_dfly_projection(
                 self.scratch.lc_low,
                 draft_w.lc_out_proj,
                 self.scratch.lc_delta,
@@ -721,6 +811,15 @@ class PreparedDFlyDraft:
 
     def _release_examples(self) -> None:
         self.scratch = None
+
+    def bf12_targets(self) -> tuple[object, ...]:
+        targets: list[object] = [self.mtp_eh_proj, self.head]
+        for layer in self.layers:
+            targets.extend(layer.bf12_targets())
+        for proj in (self.hc_gate_up, self.hc_down, self.lc_gate_up, self.lc_down, self.lc_out_proj):
+            if proj is not None:
+                targets.append(proj)
+        return tuple(targets)
 
     def rebind_pages(self) -> None:
         for layer in self.layers:
@@ -908,6 +1007,12 @@ class PreparedDFlySpeculativeRound:
         self.offset = torch.zeros(b, dtype=torch.int64, device=device)
         self.sampled = torch.zeros(b, dtype=torch.int64, device=device)
         self.operations = None
+        bf12_targets: list[object] = []
+        if getattr(self.decoder, "head", None) is not None:
+            bf12_targets.append(self.decoder.head)
+        if self.draft is not None:
+            bf12_targets.extend(self.draft.bf12_targets())
+        self.compilation_variant = with_bf12_csr_compilation_variant("shared", *bf12_targets)
 
     def rebind_pages(self) -> None:
         self.decoder.rebind_pages()
