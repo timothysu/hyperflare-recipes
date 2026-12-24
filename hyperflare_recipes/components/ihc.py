@@ -335,7 +335,8 @@ class PreparedIHC:
             streams.view(t, -1), fn, mixes, session=session, name=name,
         ).functional(session=session)
         if self.prefill:
-            self._bind_projection(streams)
+            if self.projection.plan.selection is not None:
+                self._bind_projection(streams)
             register_finalizer(session, lambda: self._bind_projection(streams))
         else:
             self._warm_kernels(streams)
