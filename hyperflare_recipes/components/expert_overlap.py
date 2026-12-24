@@ -2157,6 +2157,14 @@ def select_shared_expert_schedule(
                 retain_forwards=True,
                 compile_options=pdl_compile_options(device) if is_cuda else None,
             )
+            # Release initial capture-validation graphs before racing so private
+            # CUDA graph pools do not coexist with b12x benchmark trial graphs.
+            if graphs:
+                reset_captured_graphs(graphs, drain_device=device if is_cuda else None)
+                graphs.clear()
+                if is_cuda:
+                    gc.collect()
+                    torch.cuda.empty_cache()
 
         if validate_output is None:
             reference_schedule = (
@@ -2460,7 +2468,7 @@ class SharedExpertScheduleTuning:
                     dist_coordinator.barrier(
                         "shared-expert schedule trial inputs", dist_coordinator.ranks
                     )
-                captured_by_device[device] = capture_forwards(
+                dev_graphs, dev_compiled = capture_forwards(
                     dev_forwards,
                     by_device_signatures[device],
                     session=session,
@@ -2473,6 +2481,17 @@ class SharedExpertScheduleTuning:
                     retain_forwards=True,
                     compile_options=pdl_compile_options(device) if is_cuda else None,
                 )
+                # Release initial capture-validation graphs immediately before
+                # composition racing; select_shared_expert_schedule uses only
+                # dev_compiled, and retaining all candidate graph pools across
+                # groups inflates peak VRAM by gigabytes on CSF MoE models.
+                if dev_graphs:
+                    reset_captured_graphs(dev_graphs, drain_device=device if is_cuda else None)
+                    dev_graphs.clear()
+                    if is_cuda:
+                        gc.collect()
+                        torch.cuda.empty_cache()
+                captured_by_device[device] = (dev_graphs, dev_compiled)
 
             clocks = getattr(session, "_tuning_clocks", nullcontext)
             with (
@@ -2523,6 +2542,15 @@ class SharedExpertScheduleTuning:
                             _precompiled=(group_graphs, group_compiled),
                             _plan_digest=eff_plan_digest,
                         )
+                        for name in forward_names.values():
+                            retired = dev_compiled.pop(name, None)
+                            if retired is not None:
+                                retired.retire_after_capture()
+                        group_graphs = None
+                        group_compiled = None
+                        if trial.output_tensor.device.type == "cuda":
+                            gc.collect()
+                            torch.cuda.empty_cache()
                     for entry in entries:
                         entry.apply_schedule(str(chosen["implementation"]))
                     report.append({"geometry": key.to_geometry(), "targets": len(entries), **chosen})
