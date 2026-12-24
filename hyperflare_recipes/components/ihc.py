@@ -147,7 +147,30 @@ def _prefill(S, Branch, Shared, Post, Gain, Updated, Fn, Stats, T: tl.constexpr,
             else:
                 values = left
         vals = values.to(tl.float32)
-        if PACK == 4:
+        if PACK == 8:
+            ve, vo = tl.split(tl.reshape(vals, (BT, THREADS * 4, 2)))
+            ve0, ve2 = tl.split(tl.reshape(ve, (BT, THREADS * 2, 2)))
+            vo1, vo3 = tl.split(tl.reshape(vo, (BT, THREADS * 2, 2)))
+            v0, v4 = tl.split(tl.reshape(ve0, (BT, THREADS, 2)))
+            v2, v6 = tl.split(tl.reshape(ve2, (BT, THREADS, 2)))
+            v1, v5 = tl.split(tl.reshape(vo1, (BT, THREADS, 2)))
+            v3, v7 = tl.split(tl.reshape(vo3, (BT, THREADS, 2)))
+            we, wo = tl.split(tl.reshape(weight, (G, THREADS * 4, 2)))
+            we0, we2 = tl.split(tl.reshape(we, (G, THREADS * 2, 2)))
+            wo1, wo3 = tl.split(tl.reshape(wo, (G, THREADS * 2, 2)))
+            w0, w4 = tl.split(tl.reshape(we0, (G, THREADS, 2)))
+            w2, w6 = tl.split(tl.reshape(we2, (G, THREADS, 2)))
+            w1, w5 = tl.split(tl.reshape(wo1, (G, THREADS, 2)))
+            w3, w7 = tl.split(tl.reshape(wo3, (G, THREADS, 2)))
+            acc = tl.fma(v0[:, None, :], w0[None, :, :], acc)
+            acc = tl.fma(v1[:, None, :], w1[None, :, :], acc)
+            acc = tl.fma(v2[:, None, :], w2[None, :, :], acc)
+            acc = tl.fma(v3[:, None, :], w3[None, :, :], acc)
+            acc = tl.fma(v4[:, None, :], w4[None, :, :], acc)
+            acc = tl.fma(v5[:, None, :], w5[None, :, :], acc)
+            acc = tl.fma(v6[:, None, :], w6[None, :, :], acc)
+            acc = tl.fma(v7[:, None, :], w7[None, :, :], acc)
+        elif PACK == 4:
             ve, vo = tl.split(tl.reshape(vals, (BT, THREADS * 2, 2)))
             v0, v2 = tl.split(tl.reshape(ve, (BT, THREADS, 2)))
             v1, v3 = tl.split(tl.reshape(vo, (BT, THREADS, 2)))
@@ -320,7 +343,22 @@ class PreparedIHC:
         config = self.projection.plan.selection.config
         if config.backend not in ("mixed_vector", "simt"):
             raise ValueError(f"unsupported FP32 iHC projection schedule {config.backend}")
-        schedule = (config.block_threads, 4 if config.backend == "mixed_vector" else 1)
+        if config.backend == "mixed_vector":
+            from b12x.gemm.bf16_gemv._kernel import MixedVectorGemvKernel
+
+            k = 4 * self.shape[2]
+            padded = triton.next_power_of_2(k)
+            aligned32 = isinstance(self.fn, torch._subclasses.FakeTensor) or (self.fn.data_ptr() & 31) == 0
+            uses_v8 = (
+                hasattr(MixedVectorGemvKernel, "_mixed_v8_step")
+                and k % 8 == 0
+                and aligned32
+                and config.block_threads * 8 <= padded
+            )
+            pack = 8 if uses_v8 else 4
+        else:
+            pack = 1
+        schedule = (config.block_threads, pack)
         self.threads, self.pack = schedule
         if self._warmed_schedule != schedule:
             self._warm_kernels(streams)

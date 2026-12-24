@@ -331,7 +331,14 @@ def _export_boundaries(root):
         forwards = {"decode": _EngramBoundaryForward(4, False), "prefill": _EngramBoundaryForward(128, True)}
         assert set(loads) == symbols
         loads.clear()
-        signatures = {name: GraphSignature(name, fn.streams.shape[0], 1) for name, fn in forwards.items()}
+        signatures = {
+            name: (
+                GraphSignature("prefill", 1, fn.streams.shape[0])
+                if name == "prefill"
+                else GraphSignature(name, fn.streams.shape[0], 1)
+            )
+            for name, fn in forwards.items()
+        }
         cache = ForwardCache(namespace={"component": "engram-ihc"}, device="cuda:0", root=root, compile_workers=1)
         compiled = cache.prepare_many(forwards, signatures, progress=StartupProgress())
         graphs = {}

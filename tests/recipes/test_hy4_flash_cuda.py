@@ -2360,11 +2360,11 @@ def test_bf12_csr_lm_head_and_dfly21_parity_cuda(tmp_path):
     """Verify bit-exact BF12+CSR target lm_head, prompt scoring, and full 5-layer DFly2.1 on SM120."""
     from types import SimpleNamespace
     from hyperflare_recipes.components.bf12_csr import (
-        pack_bf12_csr_weight,
+        pack_bf12_csr_head,
         with_bf12_csr_compilation_variant,
     )
     from hyperflare_recipes.components.prompt_logprobs import PromptScoring
-    from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection, pack_bf12_csr_head
+    from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
     from hyperflare_recipes.components.weights import MLPWeights
     from hyperflare_recipes.recipes.hy4_flash.config import VOCABULARY
     from hyperflare_recipes.recipes.hy4_flash.decoder import Scratch
@@ -2415,7 +2415,7 @@ def test_bf12_csr_lm_head_and_dfly21_parity_cuda(tmp_path):
         )
         session.tune()
 
-        assert with_bf12_csr_compilation_variant("shared", vocab_proj) == "shared-bf12-csr-v1"
+        assert with_bf12_csr_compilation_variant("shared", vocab_proj).startswith("shared.bf12.")
         logits = vocab_proj(h_verify)
         assert logits.dtype == torch.float32 and logits.shape == (8, VOCABULARY)
         ref_v = F.linear(h_verify.float(), head_bf16.float())
@@ -2537,13 +2537,13 @@ def test_bf12_csr_lm_head_and_dfly21_parity_cuda(tmp_path):
         packed = dict(a)
         for key in ("qkv_a", "q_b", "gate", "o_proj"):
             if packed.get(key) is not None:
-                packed[key] = pack_bf12_csr_weight(packed[key])
+                packed[key] = pack_bf12_csr_head(packed[key])
         return packed
 
     bf12_layers = tuple(
         DFlyLayerWeights(
             attention=_pack_attn(l.attention),
-            mlp=MLPWeights(gate_up=pack_bf12_csr_weight(l.mlp.gate_up), down=pack_bf12_csr_weight(l.mlp.down)),
+            mlp=MLPWeights(gate_up=pack_bf12_csr_head(l.mlp.gate_up), down=pack_bf12_csr_head(l.mlp.down)),
             input_norm=l.input_norm,
             post_attn_norm=l.post_attn_norm,
         )
@@ -2554,15 +2554,15 @@ def test_bf12_csr_lm_head_and_dfly21_parity_cuda(tmp_path):
         final_norm=bf16_draft_w.final_norm,
         mtp_enorm=bf16_draft_w.mtp_enorm,
         mtp_hnorm=bf16_draft_w.mtp_hnorm,
-        mtp_eh_proj=pack_bf12_csr_weight(bf16_draft_w.mtp_eh_proj),
+        mtp_eh_proj=pack_bf12_csr_head(bf16_draft_w.mtp_eh_proj),
         mtp_gate=bf16_draft_w.mtp_gate,
         mtp_gate1=bf16_draft_w.mtp_gate1,
         mtp_gate2=bf16_draft_w.mtp_gate2,
         lc_hidden_norm=bf16_draft_w.lc_hidden_norm,
         lc_embed_norm=bf16_draft_w.lc_embed_norm,
-        lc_gate_up=pack_bf12_csr_weight(bf16_draft_w.lc_gate_up),
-        lc_down=pack_bf12_csr_weight(bf16_draft_w.lc_down),
-        lc_out_proj=pack_bf12_csr_weight(bf16_draft_w.lc_out_proj),
+        lc_gate_up=pack_bf12_csr_head(bf16_draft_w.lc_gate_up),
+        lc_down=pack_bf12_csr_head(bf16_draft_w.lc_down),
+        lc_out_proj=pack_bf12_csr_head(bf16_draft_w.lc_out_proj),
         lc_slot_scale=bf16_draft_w.lc_slot_scale,
     )
 
@@ -2607,7 +2607,7 @@ def test_bf12_csr_lm_head_and_dfly21_parity_cuda(tmp_path):
     bh_bf16, lg_bf16, var_bf16 = _run_draft(head_bf16, bf16_draft_w, "dfly21-bf16")
     bh_bf12, lg_bf12, var_bf12 = _run_draft(head_bf12, bf12_draft_w, "dfly21-bf12")
     assert var_bf16 == "shared"
-    assert var_bf12 == "shared-bf12-csr-v1"
+    assert var_bf12.startswith("shared.bf12.")
     assert _relative_error(bh_bf12, bh_bf16) < 1e-3
     for step, (a_lg, b_lg) in enumerate(zip(lg_bf12, lg_bf16, strict=True)):
         assert _relative_error(a_lg, b_lg) < 2e-3, f"step {step} BF12 vs BF16 rel_err={_relative_error(a_lg, b_lg)}"

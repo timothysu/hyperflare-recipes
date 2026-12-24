@@ -695,9 +695,10 @@ def test_dual_bank_sparse_mla_contract_validation():
 
 
 @torch.no_grad()
-def test_sparse_mla_decode_autotunes_with_zeroed_export_scratch():
+def test_sparse_mla_decode_autotunes_with_zeroed_export_scratch(tmp_path):
     """Decode autotuning uses private full-width fixtures even when export-time lengths are zero."""
     from b12x.attention._shared.mla.reference import pack_mla_kv_cache_reference, sparse_mla_reference
+    import uuid
 
     device = torch.device("cuda:0")
     rows, heads, width = 2, 32, 512
@@ -712,7 +713,7 @@ def test_sparse_mla_decode_autotunes_with_zeroed_export_scratch():
 
     with RecordedPreparationSession(
         device=device,
-        checkpoint="sparse-mla-zero-export-scratch",
+        checkpoint=f"sparse-mla-zero-export-scratch-{tmp_path.name}-{uuid.uuid4().hex}",
         workload_schema="glm-latent-v1",
         numerical_policy="default",
         autotune_effort="default",
