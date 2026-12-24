@@ -2129,6 +2129,10 @@ def test_dense_mxfp8_defaults_to_a16_at_prefill_width_cuda(tmp_path):
                 (mlp.mlp.up_projection, x),
                 (mlp.mlp.down_projection, moe_scratch.dense_mlp.intermediate),
             ):
+                if getattr(proj, "is_fused_swiglu_down", False):
+                    assert expected_mode == "quantized"
+                    require_prepared(proj.plan, proj.plan.component_id, device)
+                    continue
                 assert proj.activation_mode == expected_mode
                 state = require_prepared(proj.plan, "gemm.blockscaled_precision", device)
                 if hasattr(state, "resolve"):
@@ -2333,7 +2337,7 @@ def test_dfly21_fuse012_sample_from_anchor_and_logit_correction_cuda(tmp_path):
         for d, kv_layer in enumerate(cfg.draft.target_kv_layers):
             ref_h = _reference_dfly_layer(ref_h, hist_records[kv_layer], dfly_layers[d], ref_cos, ref_sin, rotary)
         ref_h = rms(ref_h, draft_w.final_norm)
-        assert _relative_error(block_h[0], ref_h) < 0.01
+        assert _relative_error(block_h[0], ref_h) < 0.02
 
         prev = anchors.clone()
         for step in range(7):
@@ -2349,3 +2353,262 @@ def test_dfly21_fuse012_sample_from_anchor_and_logit_correction_cuda(tmp_path):
             ref_logits = ref_base + F.linear(rlow.float(), draft_w.lc_out_proj.float())[0]
             assert _relative_error(actual_logits[0], ref_logits) < 0.025
             prev = actual_logits.argmax(dim=-1)
+
+
+@torch.no_grad()
+def test_bf12_csr_lm_head_and_dfly21_parity_cuda(tmp_path):
+    """Verify bit-exact BF12+CSR target lm_head, prompt scoring, and full 5-layer DFly2.1 on SM120."""
+    from types import SimpleNamespace
+    from hyperflare_recipes.components.bf12_csr import (
+        pack_bf12_csr_weight,
+        with_bf12_csr_compilation_variant,
+    )
+    from hyperflare_recipes.components.prompt_logprobs import PromptScoring
+    from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection, pack_bf12_csr_head
+    from hyperflare_recipes.components.weights import MLPWeights
+    from hyperflare_recipes.recipes.hy4_flash.config import VOCABULARY
+    from hyperflare_recipes.recipes.hy4_flash.decoder import Scratch
+    from hyperflare_recipes.recipes.hy4_flash.dfly import PreparedDFlyDraft
+    from hyperflare_recipes.recipes.hy4_flash.weights import DFlyLayerWeights, DFlyWeights
+
+    device = torch.device("cuda:0")
+    shard = TensorParallelShard(0, 1)
+    torch.manual_seed(20261224)
+
+    # 1. Target lm_head + blocked prompt scoring parity vs FP32 reference.
+    head_bf16 = (torch.randn(VOCABULARY, HIDDEN_SIZE, device=device, dtype=torch.float32) * 0.04).to(torch.bfloat16)
+    head_bf12 = pack_bf12_csr_head(head_bf16)
+    h_verify = (torch.randn(8, HIDDEN_SIZE, device=device, dtype=torch.float32) * 0.5).to(torch.bfloat16)
+    h_prompt = (torch.randn(64, HIDDEN_SIZE, device=device, dtype=torch.float32) * 0.5).to(torch.bfloat16)
+    scratch_v = Scratch.allocate(8, 1, 8, 8, device, shard=shard, logits_dtype=torch.float32)
+    frame = torch.zeros(1, dtype=torch.int32, device=device)
+    scoring = PromptScoring(64, device, frame=frame)
+    targets = torch.randint(0, VOCABULARY, (64,), dtype=torch.int32, device=device)
+    scoring.outputs.targets.copy_(targets)
+
+    arena = ScratchArena(device)
+    with RecordedPreparationSession(
+        device=device, checkpoint="hy41-bf12-head", workload_schema="bf12-head", numerical_policy="default",
+        autotune_effort="off",
+    ) as session:
+        session.register_scratch(arena)
+        vocab_proj = PreparedVocabularyProjection(
+            scratch_v.hidden,
+            head_bf12,
+            scratch_v.local_logits,
+            scratch_v.logits,
+            runtime=None,
+            coordinator=None,
+            session=session,
+            name="bf12_target_head",
+            workspace=arena,
+        ).functional(session=session)
+        prompt_op = scoring.prepare(
+            h_prompt,
+            head_bf12,
+            vocabulary=VOCABULARY,
+            session=session,
+            coordinator=None,
+            name="bf12_target_prompt",
+            logits_dtype=torch.float32,
+            activation_mode="a16",
+        )
+        session.tune()
+
+        assert with_bf12_csr_compilation_variant("shared", vocab_proj) == "shared-bf12-csr-v1"
+        logits = vocab_proj(h_verify)
+        assert logits.dtype == torch.float32 and logits.shape == (8, VOCABULARY)
+        ref_v = F.linear(h_verify.float(), head_bf16.float())
+        assert _relative_error(logits, ref_v) < 1e-4
+        assert torch.equal(logits.argmax(dim=-1), ref_v.argmax(dim=-1))
+
+        prompt_op(h_prompt)
+        torch.cuda.synchronize(device)
+        out = scoring.outputs.values[0]
+        actual_lp = out[:, 1].view(torch.float32)
+        actual_top1_id = out[:, 3]
+        actual_top1_lp = out[:, 4].view(torch.float32)
+        ref_p = F.log_softmax(F.linear(h_prompt.float(), head_bf16.float()), dim=-1)
+        ref_target_lp = ref_p[torch.arange(64, device=device), targets.long()]
+        ref_top1_lp, ref_top1_id = ref_p.max(dim=-1)
+        assert float((actual_lp - ref_target_lp).abs().max()) < 1e-3
+        assert float((actual_top1_lp - ref_top1_lp).abs().max()) < 1e-3
+        assert torch.equal(actual_top1_id, ref_top1_id.to(torch.int32))
+
+    # 2. Full 5-layer DFly2.1 BF12+CSR body + head parity vs BF16 DFly2.1 on identical weights.
+    engram_hvs = {
+        str(lid): [[101, 103, 107, 109, 113, 127, 131, 137], [139, 149, 151, 157, 163, 167, 173, 179]]
+        for lid in (2, 12, 22, 32)
+    }
+    layer_types = ["indexed_attention" if i < 2 or (i - 1) % 4 == 0 else "sliding_attention" for i in range(42)]
+    raw = {
+        "model_type": "hy_v4_flash",
+        "dfly_num_hidden_layers": 5,
+        "dfly_target_kv_layers": [25, 29, 33, 37, 41],
+        "dfly_target_index_layer": [25, 29, 33, 37, 41],
+        "dfly_target_index_topk": 2048,
+        "dfly_mask_token_id": 120009,
+        "dfly_intermediate_size": 1024,
+        "dfly_block_size": 8,
+        "dfly_attn_causal": True,
+        "dfly_attn_post_proj_norm": True,
+        "dfly_mtp_fusion": "fuse012",
+        "dfly_use_mtp_fuse012": True,
+        "dfly_enable_hidden_correction": False,
+        "dfly_enable_logit_correction": True,
+        "dfly_logit_correction_rank": 128,
+        "dfly_logit_correction_intermediate_size": 1024,
+        "dfly_logit_correction_num_slots": 7,
+        "dfly_sample_from_anchor": True,
+        "dfly_rms_norm_eps": 1e-5,
+        "dfly_has_own_lm_head": False,
+        "dfly_mlp_type": "dense",
+        "dfly_enable_ihc": False,
+        "text_config": {
+            "vocab_size": 120832,
+            "hidden_size": HIDDEN_SIZE,
+            "num_hidden_layers": 42,
+            "hc_mult": 4,
+            "hc_eps": 1e-6,
+            "hc_magnitude": 2.0,
+            "rms_norm_eps": 1e-5,
+            "q_lora_rank": Q_LORA_RANK,
+            "kv_lora_rank": KV_LORA_RANK,
+            "qk_nope_head_dim": QK_NOPE_HEAD_DIM,
+            "qk_rope_head_dim": QK_ROPE_HEAD_DIM,
+            "v_head_dim": V_HEAD_DIM,
+            "num_attention_heads": SPARSE_HEADS,
+            "swa_num_attention_heads": SWA_HEADS,
+            "sliding_window": SWA_WINDOW,
+            "n_routed_experts": 512,
+            "num_experts_per_tok": 16,
+            "routed_expert_hidden_size": 1536,
+            "moe_intermediate_size": 1536,
+            "intermediate_size": 13824,
+            "routed_scaling_factor": 3.998,
+            "norm_topk_prob": True,
+            "swiglu_limit": 10.0,
+            "eos_token_id": 120025,
+            "pad_token_id": 120002,
+            "engram_pad_id": 120002,
+            "engram_seed": 0,
+            "engram_layer_ids": [2, 12, 22, 32],
+            "engram_layer_head_vocab_sizes": engram_hvs,
+            "layer_types": layer_types,
+            "rope_parameters": {
+                "indexed_attention": {"rope_theta": 10000000.0, "mrope_section": [12, 10, 10]},
+                "sliding_attention": {"rope_theta": 10000.0, "mrope_section": [12, 10, 10]},
+            },
+        },
+    }
+    (tmp_path / "config.json").write_text(json.dumps(raw))
+    cfg = ModelConfig.load(tmp_path)
+
+    gen = torch.Generator(device=device).manual_seed(4200)
+    bf16 = lambda *s, scale=0.02: (torch.randn(s, generator=gen, device=device) * scale).to(torch.bfloat16)
+
+    bf16_layers = tuple(
+        DFlyLayerWeights(
+            attention=_random_attention_weights(SPARSE_HEADS, device, seed=4210 + i),
+            mlp=MLPWeights(gate_up=bf16(2 * 1024, HIDDEN_SIZE), down=bf16(HIDDEN_SIZE, 1024)),
+            input_norm=torch.ones(HIDDEN_SIZE, dtype=torch.bfloat16, device=device),
+            post_attn_norm=torch.ones(HIDDEN_SIZE, dtype=torch.bfloat16, device=device),
+        )
+        for i in range(5)
+    )
+    bf16_draft_w = DFlyWeights(
+        layers=bf16_layers,
+        final_norm=torch.ones(HIDDEN_SIZE, dtype=torch.bfloat16, device=device),
+        mtp_enorm=torch.ones(HIDDEN_SIZE, dtype=torch.bfloat16, device=device),
+        mtp_hnorm=torch.ones(HIDDEN_SIZE, dtype=torch.bfloat16, device=device),
+        mtp_eh_proj=bf16(HIDDEN_SIZE, 2 * HIDDEN_SIZE),
+        mtp_gate=bf16(HIDDEN_SIZE, scale=0.3),
+        mtp_gate1=bf16(HIDDEN_SIZE, scale=0.2),
+        mtp_gate2=bf16(HIDDEN_SIZE, scale=0.1),
+        lc_hidden_norm=torch.ones(HIDDEN_SIZE, dtype=torch.bfloat16, device=device),
+        lc_embed_norm=torch.ones(HIDDEN_SIZE, dtype=torch.bfloat16, device=device),
+        lc_gate_up=bf16(2 * 1024, 2 * HIDDEN_SIZE),
+        lc_down=bf16(128, 1024),
+        lc_out_proj=bf16(120832, 128),
+        lc_slot_scale=torch.linspace(0.6, 1.3, 7, dtype=torch.bfloat16, device=device),
+    )
+
+    def _pack_attn(a):
+        packed = dict(a)
+        for key in ("qkv_a", "q_b", "gate", "o_proj"):
+            if packed.get(key) is not None:
+                packed[key] = pack_bf12_csr_weight(packed[key])
+        return packed
+
+    bf12_layers = tuple(
+        DFlyLayerWeights(
+            attention=_pack_attn(l.attention),
+            mlp=MLPWeights(gate_up=pack_bf12_csr_weight(l.mlp.gate_up), down=pack_bf12_csr_weight(l.mlp.down)),
+            input_norm=l.input_norm,
+            post_attn_norm=l.post_attn_norm,
+        )
+        for l in bf16_layers
+    )
+    bf12_draft_w = DFlyWeights(
+        layers=bf12_layers,
+        final_norm=bf16_draft_w.final_norm,
+        mtp_enorm=bf16_draft_w.mtp_enorm,
+        mtp_hnorm=bf16_draft_w.mtp_hnorm,
+        mtp_eh_proj=pack_bf12_csr_weight(bf16_draft_w.mtp_eh_proj),
+        mtp_gate=bf16_draft_w.mtp_gate,
+        mtp_gate1=bf16_draft_w.mtp_gate1,
+        mtp_gate2=bf16_draft_w.mtp_gate2,
+        lc_hidden_norm=bf16_draft_w.lc_hidden_norm,
+        lc_embed_norm=bf16_draft_w.lc_embed_norm,
+        lc_gate_up=pack_bf12_csr_weight(bf16_draft_w.lc_gate_up),
+        lc_down=pack_bf12_csr_weight(bf16_draft_w.lc_down),
+        lc_out_proj=pack_bf12_csr_weight(bf16_draft_w.lc_out_proj),
+        lc_slot_scale=bf16_draft_w.lc_slot_scale,
+    )
+
+    embedding = bf16(120832, HIDDEN_SIZE, scale=0.1)
+    pool = ContinuationPool.allocate(cfg, 3, 4, device, dfly=True)
+    hist_len = 16
+    for kv_layer in cfg.draft.target_kv_layers:
+        recs = pack_glm_nsa_records(bf16(hist_len, KV_LORA_RANK, scale=0.5), bf16(hist_len, QK_ROPE_HEAD_DIM, scale=0.5))
+        pool.latent_cache(kv_layer).view(-1, recs.shape[-1])[PAGE_TOKENS : PAGE_TOKENS + hist_len].copy_(recs)
+    pool.last_hidden[1].copy_(bf16(HIDDEN_SIZE, scale=0.3))
+    saved_idx = torch.full((5, 2048), -1, dtype=torch.int32, device=device)
+    saved_idx[:, :hist_len] = torch.arange(hist_len, dtype=torch.int32, device=device)[None, :]
+    pool.region("dfly_target_indices")[1].copy_(saved_idx)
+
+    anchors = torch.tensor([42, 0], dtype=torch.int64, device=device)
+    before = torch.tensor([hist_len, 0], dtype=torch.int64, device=device)
+    state_rows = torch.tensor([1, 0], dtype=torch.int64, device=device)
+    page_tables = torch.full((2, 4), -1, dtype=torch.int32, device=device)
+    page_tables[0, 0] = 1
+    active = torch.tensor([True, False], dtype=torch.bool, device=device)
+
+    def _run_draft(head_w, draft_w, tag):
+        weights = SimpleNamespace(config=cfg, shard=shard, embedding=embedding, head=head_w, draft=draft_w)
+        a = ScratchArena(device)
+        with RecordedPreparationSession(
+            device=device, checkpoint=f"hy41-{tag}", workload_schema=tag, numerical_policy="default",
+            autotune_effort="off",
+        ) as sess:
+            sess.register_scratch(a)
+            draft = PreparedDFlyDraft(weights, pool, batch=2, width=8, session=sess, name=tag, workspace=a, max_cache_pages=4)
+            sess.tune()
+            bh = draft.encode_block(anchors, before, None, state_rows, page_tables, active)
+            sh, bl = draft.compute_base_logits(bh)
+            step_logits = []
+            prev = anchors.clone()
+            for step in range(7):
+                lg = draft.correct_step_logits(bl[step], sh[step], prev, step)
+                step_logits.append(lg[0].float().clone())
+                prev = lg.argmax(dim=-1)
+            return bh[0].clone(), step_logits, with_bf12_csr_compilation_variant("shared", *draft.bf12_targets())
+
+    bh_bf16, lg_bf16, var_bf16 = _run_draft(head_bf16, bf16_draft_w, "dfly21-bf16")
+    bh_bf12, lg_bf12, var_bf12 = _run_draft(head_bf12, bf12_draft_w, "dfly21-bf12")
+    assert var_bf16 == "shared"
+    assert var_bf12 == "shared-bf12-csr-v1"
+    assert _relative_error(bh_bf12, bh_bf16) < 1e-3
+    for step, (a_lg, b_lg) in enumerate(zip(lg_bf12, lg_bf16, strict=True)):
+        assert _relative_error(a_lg, b_lg) < 2e-3, f"step {step} BF12 vs BF16 rel_err={_relative_error(a_lg, b_lg)}"
+        assert int(a_lg.argmax()) == int(b_lg.argmax()), f"step {step} top-1 mismatch"

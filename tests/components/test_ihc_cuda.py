@@ -367,7 +367,21 @@ def _export_boundaries(root):
 
 def test_export_compiled_engram_boundaries(tmp_path):
     # CUPTI must subscribe before Triton loads these modules in the process.
+    from pathlib import Path
     import subprocess
     import sys
-    subprocess.run([sys.executable, "-c", "from tests.components.test_ihc_cuda import _export_boundaries; "
-                    "import sys; _export_boundaries(sys.argv[1])", str(tmp_path)], check=True)
+
+    repo_root = str(Path(__file__).resolve().parents[2])
+    env = dict(os.environ)
+    env["PYTHONPATH"] = f"{repo_root}{os.pathsep}{env['PYTHONPATH']}" if env.get("PYTHONPATH") else repo_root
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from tests.components.test_ihc_cuda import _export_boundaries; "
+            "import sys; _export_boundaries(sys.argv[1])",
+            str(tmp_path),
+        ],
+        check=True,
+        env=env,
+    )

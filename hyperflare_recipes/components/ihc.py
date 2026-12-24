@@ -300,6 +300,7 @@ class PreparedIHC:
         self.eps, self.hc_eps, self.magnitude = eps, hc_eps, magnitude
         self.gates = g
         self.threads, self.pack = 32, 1
+        self._warmed_schedule = None
         self.prefill = t > 64
         self.batch = 4 if t >= 256 else 1
         # Prefill (t > 64) fuses the BF16xFP32 gate projection into _update_out and does not
@@ -310,6 +311,7 @@ class PreparedIHC:
             streams.view(t, -1), fn, mixes, session=session, name=name,
         ).functional(session=session)
         if self.prefill:
+            self._bind_projection(streams)
             register_finalizer(session, lambda: self._bind_projection(streams))
         else:
             self._warm_kernels(streams)
@@ -318,9 +320,11 @@ class PreparedIHC:
         config = self.projection.plan.selection.config
         if config.backend not in ("mixed_vector", "simt"):
             raise ValueError(f"unsupported FP32 iHC projection schedule {config.backend}")
-        self.threads = config.block_threads
-        self.pack = 4 if config.backend == "mixed_vector" else 1
-        self._warm_kernels(streams)
+        schedule = (config.block_threads, 4 if config.backend == "mixed_vector" else 1)
+        self.threads, self.pack = schedule
+        if self._warmed_schedule != schedule:
+            self._warm_kernels(streams)
+            self._warmed_schedule = schedule
 
     def _warm_kernels(self, streams):
         if isinstance(streams, torch._subclasses.FakeTensor):

@@ -835,7 +835,7 @@ class PreparedDFlyDraft:
         active: torch.Tensor,
     ) -> torch.Tensor:
         """Run the 5 DFly layers over ``[anchor, MASK, ..., MASK]`` and return ``[B, query_width, 3072]``."""
-        b, w = self.batch, self.query_width
+        b, w = self.batch, getattr(self, "query_width", self.width)
         device = anchor_tokens.device
 
         # Gather target last_hidden and reused top-2048 logical token positions per draft layer,
@@ -853,12 +853,14 @@ class PreparedDFlyDraft:
         anchors = embeds[:, 0].contiguous()
         cat = torch.cat((self.mtp_enorm(anchors), self.mtp_hnorm(target_hidden)), dim=-1).contiguous()
         fused = self.mtp_eh_proj(cat)
+        mtp_gate1 = getattr(self, "mtp_gate1", None)
+        mtp_gate2 = getattr(self, "mtp_gate2", None)
         parts = [(anchors + self.mtp_gate * fused).unsqueeze(1)]
         if w > 1:
-            slot1 = embeds[:, 1] + self.mtp_gate1 * fused if self.mtp_gate1 is not None else embeds[:, 1]
+            slot1 = embeds[:, 1] + mtp_gate1 * fused if mtp_gate1 is not None else embeds[:, 1]
             parts.append(slot1.unsqueeze(1))
         if w > 2:
-            slot2 = embeds[:, 2] + self.mtp_gate2 * fused if self.mtp_gate2 is not None else embeds[:, 2]
+            slot2 = embeds[:, 2] + mtp_gate2 * fused if mtp_gate2 is not None else embeds[:, 2]
             parts.append(slot2.unsqueeze(1))
         if w > 3:
             parts.append(embeds[:, 3:])
@@ -906,8 +908,13 @@ class PreparedDFlyDraft:
         prev_embed = self.step_embed(token_ids=prev_tokens.clamp(0, VOCABULARY - 1)).to(slot_hidden.dtype)
         combined = torch.cat((self.lc_hidden_norm(slot_hidden), self.lc_embed_norm(prev_embed)), dim=-1).contiguous()
         gu = self.lc_gate_up(combined)
-        inter = torch.empty(self._corr_inter_shape, dtype=combined.dtype, device=combined.device)
-        torch.ops.b12x.hyperconnection_swiglu(gu, inter, float("inf"), False, self.corr_act_plan.handle)
+        corr_act_plan = getattr(self, "corr_act_plan", None)
+        if corr_act_plan is not None:
+            inter = torch.empty(self._corr_inter_shape, dtype=combined.dtype, device=combined.device)
+            torch.ops.b12x.hyperconnection_swiglu(gu, inter, float("inf"), False, corr_act_plan.handle)
+        else:
+            gate, up = gu.chunk(2, dim=-1)
+            inter = (F.silu(gate) * up).contiguous()
         low = self.lc_down(inter)
         if self.lc_slot_scale is not None:
             low = (low * self.lc_slot_scale[step].to(low.dtype)).contiguous()
@@ -921,8 +928,13 @@ class PreparedDFlyDraft:
         prev_embed = self.step_embed(token_ids=prev_tokens.clamp(0, VOCABULARY - 1)).to(slot_hidden.dtype)
         combined = torch.cat((self.hc_hidden_norm(slot_hidden), self.hc_embed_norm(prev_embed)), dim=-1).contiguous()
         gu = self.hc_gate_up(combined)
-        inter = torch.empty(self._corr_inter_shape, dtype=combined.dtype, device=combined.device)
-        torch.ops.b12x.hyperconnection_swiglu(gu, inter, float("inf"), False, self.corr_act_plan.handle)
+        corr_act_plan = getattr(self, "corr_act_plan", None)
+        if corr_act_plan is not None:
+            inter = torch.empty(self._corr_inter_shape, dtype=combined.dtype, device=combined.device)
+            torch.ops.b12x.hyperconnection_swiglu(gu, inter, float("inf"), False, corr_act_plan.handle)
+        else:
+            gate, up = gu.chunk(2, dim=-1)
+            inter = (F.silu(gate) * up).contiguous()
         corrected = slot_hidden + self.hc_down(inter)
         return self.head(corrected)
 
@@ -1125,18 +1137,20 @@ class PreparedDFlySpeculativeRound:
             )
             prev_tokens = torch.where(active, candidates[:, 0], 0)
             sampled = torch.zeros(b, dtype=torch.int64, device=device)
-            if self.draft.enable_logit_correction:
+            use_logit_correction = bool(getattr(self.draft, "enable_logit_correction", False))
+            slot_offset = int(getattr(self.draft, "slot_offset", 1))
+            if use_logit_correction:
                 step_hiddens, base_logits = self.draft.compute_base_logits(block_hidden)
             else:
                 step_hiddens = base_logits = None
             for step, sampler in enumerate(proposals):
-                if self.draft.enable_logit_correction:
+                if use_logit_correction:
                     step_logits = self.draft.correct_step_logits(
                         base_logits[step], step_hiddens[step], prev_tokens, step
                     )
                 else:
                     step_logits = self.draft.step_logits(
-                        block_hidden[:, self.draft.slot_offset + step].contiguous(), prev_tokens
+                        block_hidden[:, slot_offset + step].contiguous(), prev_tokens
                     )
                 scratch = {
                     name: torch.empty(shape, dtype=dtype, device=device)

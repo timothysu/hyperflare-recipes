@@ -410,13 +410,14 @@ class HfRangeSafetensorsReader:
                         return r.read()
             except Exception as exc:
                 last_err = exc
-                stale = getattr(self._local, "session", None)
+                local = getattr(self, "_local", None)
+                stale = getattr(local, "session", None) if local is not None else None
                 if stale:
                     try:
                         stale.close()
                     except Exception:
                         pass
-                    self._local.session = None
+                    local.session = None
                 if attempt + 1 < retries:
                     time.sleep(min(2.0 ** attempt, 20.0))
         raise RuntimeError(f"Failed to fetch {url} after {retries} retries: {last_err}") from last_err
@@ -2518,6 +2519,8 @@ def quantize_checkpoint(
     seed: int = 42,
 ) -> dict:
     """Run full streaming calibration and quantization of a BF16 Hy4-flash checkpoint."""
+    if reuse_engram_from is not None and engram_format != "fp8":
+        raise ValueError("--reuse-engram-from only supports --engram-format fp8")
     t0 = time.monotonic()
     if input_hf is not None:
         reader: ShardedSafetensorsReader | HfRangeSafetensorsReader = HfRangeSafetensorsReader(
