@@ -197,7 +197,6 @@ def _collapse(S, Stats, Mix, Base, Scale, Gain, Posts, Out, D: tl.constexpr,
               EPS: tl.constexpr, HC_EPS: tl.constexpr, MAG: tl.constexpr):
     t = tl.program_id(0)
     if PARTS:
-        lane = tl.arange(0, PARTS)
         stats = Stats + t * (G + 1) * PARTS
         sq = tl.load(stats)
     else:
@@ -207,7 +206,9 @@ def _collapse(S, Stats, Mix, Base, Scale, Gain, Posts, Out, D: tl.constexpr,
     accum = tl.full((BLOCK,), 0, tl.float32)
     for s in tl.static_range(G):
         if PARTS:
-            mix = _adjacent_sum(tl.load(stats + (1 + s) * PARTS + lane), PARTS)
+            mix = 0.0
+            for w_i in tl.static_range(PARTS):
+                mix += tl.load(stats + (1 + s) * PARTS + w_i)
         else:
             mix = tl.load(Mix + t * G + s)
         logit = mix * inv * tl.load(Scale + s // 4) + tl.load(Base + s)
