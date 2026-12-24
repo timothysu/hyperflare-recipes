@@ -707,6 +707,15 @@ def prepare_rank(
     try:
         with phase(progress, "Prepare and tune kernels") as stage, transient_storage_context(core_storage):
             tuning = session.tune(show_progress=progress is not None, console=stage.console)
+        if speculation is not None:
+            speculation.scratch = None
+            speculation.examples = None
+        examples.clear()
+        prefill_storage = decode_storage = vision_storage = storage = decoder = batch = encoder = None
+        arena.release_preparation()
+        release_unused()
+        torch.cuda.empty_cache()
+
         from hyperflare_recipes.components.expert_overlap import (
             has_shared_expert_schedule_targets,
             tune_shared_expert_schedules,
@@ -721,12 +730,6 @@ def prepare_rank(
             torch.cuda.empty_cache()
         stream = torch.cuda.Stream(device=device)
         graph_pool = torch.cuda.graph_pool_handle() if core_storage is None else core_storage.graph_pool.id
-        if speculation is not None:
-            speculation.scratch = None
-            speculation.examples = None
-        examples.clear()
-        prefill_storage = decode_storage = vision_storage = storage = decoder = batch = encoder = None
-        arena.release_preparation()
         release_unused()
         graphs, compiled = capture_forwards(
             forwards,
