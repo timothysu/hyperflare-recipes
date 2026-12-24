@@ -95,6 +95,70 @@ def test_stream_boundaries(tokens):
                 _check_capture(lambda x, y, z, p: (fused(x, y, z, p, w)[2],), (s, a, b, prev))
 
 
+def test_prefill_zero_local_stack():
+    """Verify fused iHC prefill keeps local stack usage at zero bytes across all PACK=8 shapes."""
+    import ctypes
+    import triton
+    from hyperflare_recipes.components import ihc
+
+    libcuda = ctypes.CDLL("libcuda.so.1")
+    CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES = 3
+    t, d = 4096, 3072
+    streams = torch.empty((t, 4, d), device="cuda", dtype=torch.bfloat16)
+    branch = torch.empty((t, d), device="cuda", dtype=torch.bfloat16)
+    shared = torch.empty((t, d), device="cuda", dtype=torch.bfloat16)
+    post = torch.empty((t, 4), device="cuda", dtype=torch.float32)
+    gain = torch.empty((d,), device="cuda", dtype=torch.float32)
+    updated = torch.empty_like(streams)
+
+    for gates in (4, 8):
+        fn = torch.empty((gates, 4 * d), device="cuda", dtype=torch.float32)
+        for threads in (64, 128, 256):
+            stats = torch.empty((t, gates + 1, threads // 32), device="cuda", dtype=torch.float32)
+            for bt in (1, 4):
+                for entry, add in ((False, False), (True, False), (True, True)):
+                    args = (
+                        streams,
+                        branch if entry else None,
+                        shared if add else None,
+                        post if entry else None,
+                        gain if entry else None,
+                        updated if entry else None,
+                        fn,
+                        stats,
+                        t,
+                        d,
+                        triton.next_power_of_2(d),
+                        1e-6,
+                        entry,
+                        add,
+                        gates,
+                        threads,
+                        8,
+                        bt,
+                        d if entry else 0,
+                        d if add else 0,
+                    )
+                    comp = ihc._prefill.warmup(
+                        *args,
+                        grid=(triton.cdiv(t, bt), 1, 1),
+                        num_warps=8,
+                        enable_fp_fusion=False,
+                    )
+                    comp._init_handles()
+                    local_bytes = ctypes.c_int(-1)
+                    rc = libcuda.cuFuncGetAttribute(
+                        ctypes.byref(local_bytes),
+                        CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES,
+                        ctypes.c_void_p(comp.function),
+                    )
+                    assert rc == 0
+                    assert local_bytes.value == 0, (
+                        f"ihc._prefill spilled {local_bytes.value} B local stack for "
+                        f"gates={gates}, threads={threads}, bt={bt}, entry={entry}, add={add}"
+                    )
+
+
 @pytest.mark.parametrize("nvfp4", [False, True])
 @pytest.mark.parametrize("tokens", [4, 128, 4096])
 def test_engram_heads(tokens, nvfp4):

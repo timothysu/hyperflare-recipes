@@ -132,57 +132,64 @@ def _prefill(S, Branch, Shared, Post, Gain, Updated, Fn, Stats, T: tl.constexpr,
         tl.store(Stats + t * (1 + G) * warps, row_sum_fp32(row * row, 4 * D, T), t < T)
         x = tl.where((tl.arange(0, BT) == j)[:, None], row.to(tl.bfloat16)[None, :], x)
     gate = tl.arange(0, G)
-    lane = tl.arange(0, THREADS * PACK)
     acc = tl.full((BT, G, THREADS), 0., tl.float32)
     # Reuse each FP32 weight tile across tokens while preserving the selected
     # GEMV lane's FMA sequence. The second launch combines warp totals.
-    for i in tl.static_range(triton.cdiv(4 * D, THREADS * PACK)):
-        loc = lane + i * THREADS * PACK
-        weight = tl.load(Fn + gate[:, None] * (4 * D) + loc[None, :], loc[None, :] < 4 * D, 0.)
-        values = x
-        for n in tl.static_range((padded // (THREADS * PACK)).bit_length() - 1):
-            left, right = tl.split(tl.permute(tl.reshape(values, (BT, 2, padded >> (n + 1))), (0, 2, 1)))
-            if (i * THREADS * PACK) & (padded >> (n + 1)):
-                values = right
+    # For PACK == 8, process each thread's 8 elements as two 4-element halves
+    # (offsets 0..3 then 4..7) so live weight/value tiles stay in registers
+    # without spilling to CUDA local stack.
+    if PACK == 8:
+        tid = tl.arange(0, THREADS)
+        sub = tl.arange(0, 4)
+        for i in tl.static_range(triton.cdiv(4 * D, THREADS * 8)):
+            values = x
+            for n in tl.static_range((padded // (THREADS * 8)).bit_length() - 1):
+                left, right = tl.split(tl.permute(tl.reshape(values, (BT, 2, padded >> (n + 1))), (0, 2, 1)))
+                if (i * THREADS * 8) & (padded >> (n + 1)):
+                    values = right
+                else:
+                    values = left
+            lo4, hi4 = tl.split(tl.permute(tl.reshape(values, (BT, THREADS, 2, 4)), (0, 1, 3, 2)))
+            for half in tl.static_range(2):
+                loc = i * THREADS * 8 + tid[:, None] * 8 + half * 4 + sub[None, :]
+                weight = tl.load(Fn + gate[:, None, None] * (4 * D) + loc[None, :, :], loc[None, :, :] < 4 * D, 0.)
+                we, wo = tl.split(tl.reshape(weight, (G, THREADS, 2, 2)))
+                w0, w2 = tl.split(we)
+                w1, w3 = tl.split(wo)
+                v_half = (lo4 if half == 0 else hi4).to(tl.float32)
+                ve, vo = tl.split(tl.reshape(v_half, (BT, THREADS, 2, 2)))
+                v0, v2 = tl.split(ve)
+                v1, v3 = tl.split(vo)
+                acc = tl.fma(v0[:, None, :], w0[None, :, :], acc)
+                acc = tl.fma(v1[:, None, :], w1[None, :, :], acc)
+                acc = tl.fma(v2[:, None, :], w2[None, :, :], acc)
+                acc = tl.fma(v3[:, None, :], w3[None, :, :], acc)
+    else:
+        lane = tl.arange(0, THREADS * PACK)
+        for i in tl.static_range(triton.cdiv(4 * D, THREADS * PACK)):
+            loc = lane + i * THREADS * PACK
+            weight = tl.load(Fn + gate[:, None] * (4 * D) + loc[None, :], loc[None, :] < 4 * D, 0.)
+            values = x
+            for n in tl.static_range((padded // (THREADS * PACK)).bit_length() - 1):
+                left, right = tl.split(tl.permute(tl.reshape(values, (BT, 2, padded >> (n + 1))), (0, 2, 1)))
+                if (i * THREADS * PACK) & (padded >> (n + 1)):
+                    values = right
+                else:
+                    values = left
+            vals = values.to(tl.float32)
+            if PACK == 4:
+                ve, vo = tl.split(tl.reshape(vals, (BT, THREADS * 2, 2)))
+                v0, v2 = tl.split(tl.reshape(ve, (BT, THREADS, 2)))
+                v1, v3 = tl.split(tl.reshape(vo, (BT, THREADS, 2)))
+                we, wo = tl.split(tl.reshape(weight, (G, THREADS * 2, 2)))
+                w0, w2 = tl.split(tl.reshape(we, (G, THREADS, 2)))
+                w1, w3 = tl.split(tl.reshape(wo, (G, THREADS, 2)))
+                acc = tl.fma(v0[:, None, :], w0[None, :, :], acc)
+                acc = tl.fma(v1[:, None, :], w1[None, :, :], acc)
+                acc = tl.fma(v2[:, None, :], w2[None, :, :], acc)
+                acc = tl.fma(v3[:, None, :], w3[None, :, :], acc)
             else:
-                values = left
-        vals = values.to(tl.float32)
-        if PACK == 8:
-            ve, vo = tl.split(tl.reshape(vals, (BT, THREADS * 4, 2)))
-            ve0, ve2 = tl.split(tl.reshape(ve, (BT, THREADS * 2, 2)))
-            vo1, vo3 = tl.split(tl.reshape(vo, (BT, THREADS * 2, 2)))
-            v0, v4 = tl.split(tl.reshape(ve0, (BT, THREADS, 2)))
-            v2, v6 = tl.split(tl.reshape(ve2, (BT, THREADS, 2)))
-            v1, v5 = tl.split(tl.reshape(vo1, (BT, THREADS, 2)))
-            v3, v7 = tl.split(tl.reshape(vo3, (BT, THREADS, 2)))
-            we, wo = tl.split(tl.reshape(weight, (G, THREADS * 4, 2)))
-            we0, we2 = tl.split(tl.reshape(we, (G, THREADS * 2, 2)))
-            wo1, wo3 = tl.split(tl.reshape(wo, (G, THREADS * 2, 2)))
-            w0, w4 = tl.split(tl.reshape(we0, (G, THREADS, 2)))
-            w2, w6 = tl.split(tl.reshape(we2, (G, THREADS, 2)))
-            w1, w5 = tl.split(tl.reshape(wo1, (G, THREADS, 2)))
-            w3, w7 = tl.split(tl.reshape(wo3, (G, THREADS, 2)))
-            acc = tl.fma(v0[:, None, :], w0[None, :, :], acc)
-            acc = tl.fma(v1[:, None, :], w1[None, :, :], acc)
-            acc = tl.fma(v2[:, None, :], w2[None, :, :], acc)
-            acc = tl.fma(v3[:, None, :], w3[None, :, :], acc)
-            acc = tl.fma(v4[:, None, :], w4[None, :, :], acc)
-            acc = tl.fma(v5[:, None, :], w5[None, :, :], acc)
-            acc = tl.fma(v6[:, None, :], w6[None, :, :], acc)
-            acc = tl.fma(v7[:, None, :], w7[None, :, :], acc)
-        elif PACK == 4:
-            ve, vo = tl.split(tl.reshape(vals, (BT, THREADS * 2, 2)))
-            v0, v2 = tl.split(tl.reshape(ve, (BT, THREADS, 2)))
-            v1, v3 = tl.split(tl.reshape(vo, (BT, THREADS, 2)))
-            we, wo = tl.split(tl.reshape(weight, (G, THREADS * 2, 2)))
-            w0, w2 = tl.split(tl.reshape(we, (G, THREADS, 2)))
-            w1, w3 = tl.split(tl.reshape(wo, (G, THREADS, 2)))
-            acc = tl.fma(v0[:, None, :], w0[None, :, :], acc)
-            acc = tl.fma(v1[:, None, :], w1[None, :, :], acc)
-            acc = tl.fma(v2[:, None, :], w2[None, :, :], acc)
-            acc = tl.fma(v3[:, None, :], w3[None, :, :], acc)
-        else:
-            acc = tl.fma(vals[:, None, :], weight[None, :, :], acc)
+                acc = tl.fma(vals[:, None, :], weight[None, :, :], acc)
     for level in tl.static_range(5):
         lo, hi = tl.split(tl.reshape(acc, (BT, G, THREADS >> (level + 1), 2)))
         acc = lo + hi
