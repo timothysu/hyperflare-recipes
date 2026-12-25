@@ -166,6 +166,9 @@ def swa_stage_tokens(max_query_tokens: int) -> int:
     return ((needed + SWA_PAGE_SIZE - 1) // SWA_PAGE_SIZE) * SWA_PAGE_SIZE
 
 
+_UNABSORBED_SWA_MIN_TOKENS = 256
+
+
 @dataclass(frozen=True)
 class AttentionScratch:
     projected: torch.Tensor
@@ -190,6 +193,8 @@ class AttentionScratch:
     swa_staged: torch.Tensor
     swa_lengths: torch.Tensor
     index: IndexScratch
+    q_abs_backing: torch.Tensor
+    attended_backing: torch.Tensor
 
     @classmethod
     def allocate(cls, tokens: int, rows: int, max_query_tokens: int, device: torch.device) -> AttentionScratch:
@@ -199,8 +204,20 @@ class AttentionScratch:
         stage_len = swa_stage_tokens(max_query_tokens)
         projected_fused = zeros(tokens * _QKV_MAX_WIDTH)
         q_swa = zeros(tokens, SWA_HEADS, QK_HEAD_DIM)
-        q_abs_swa = zeros(tokens, SWA_HEADS, SWA_RECORD_WIDTH)
-        attended_swa = zeros(tokens, SWA_HEADS, KV_LORA_RANK)
+        q_abs_elems = tokens * SWA_HEADS * SWA_RECORD_WIDTH
+        attended_elems = tokens * SWA_HEADS * KV_LORA_RANK
+        if rows == 1 and tokens >= _UNABSORBED_SWA_MIN_TOKENS:
+            max_kv_tot = (SWA_WINDOW - 1) + max_query_tokens
+            q_abs_elems = max(q_abs_elems, max_kv_tot * SWA_HEADS * (QK_NOPE_HEAD_DIM + V_HEAD_DIM))
+            attended_elems = max(attended_elems, max_kv_tot * SWA_HEADS * QK_HEAD_DIM)
+        q_abs_backing = zeros(q_abs_elems)
+        attended_backing = zeros(attended_elems)
+        q_abs_swa = q_abs_backing[: tokens * SWA_HEADS * SWA_RECORD_WIDTH].view(
+            tokens, SWA_HEADS, SWA_RECORD_WIDTH
+        )
+        attended_swa = attended_backing[: tokens * SWA_HEADS * KV_LORA_RANK].view(
+            tokens, SWA_HEADS, KV_LORA_RANK
+        )
         lse_swa = zeros(tokens, SWA_HEADS, dtype=torch.float32)
         expanded_swa = zeros(tokens, SWA_HEADS, V_HEAD_DIM)
         gate_swa = zeros(tokens, SWA_HEADS * V_HEAD_DIM)
@@ -211,11 +228,11 @@ class AttentionScratch:
             kv_nope=zeros(tokens, KV_LORA_RANK),
             q_sparse=q_swa.view(-1)[: tokens * SPARSE_HEADS * QK_HEAD_DIM].view(tokens, SPARSE_HEADS, QK_HEAD_DIM),
             q_swa=q_swa,
-            q_abs_sparse=q_abs_swa.view(-1)[: tokens * SPARSE_HEADS * SWA_RECORD_WIDTH].view(
+            q_abs_sparse=q_abs_backing[: tokens * SPARSE_HEADS * SWA_RECORD_WIDTH].view(
                 tokens, SPARSE_HEADS, SWA_RECORD_WIDTH
             ),
             q_abs_swa=q_abs_swa,
-            attended_sparse=attended_swa.view(-1)[: tokens * SPARSE_HEADS * KV_LORA_RANK].view(
+            attended_sparse=attended_backing[: tokens * SPARSE_HEADS * KV_LORA_RANK].view(
                 tokens, SPARSE_HEADS, KV_LORA_RANK
             ),
             lse_sparse=lse_swa.view(-1)[: tokens * SPARSE_HEADS].view(tokens, SPARSE_HEADS),
@@ -233,6 +250,8 @@ class AttentionScratch:
             swa_staged=zeros(rows, stage_len, SWA_RECORD_WIDTH),
             swa_lengths=zeros(rows, dtype=torch.int32),
             index=IndexScratch.allocate(tokens, device),
+            q_abs_backing=q_abs_backing,
+            attended_backing=attended_backing,
         )
 
     def rows(self, tokens: int, rows: int, max_query_tokens: int) -> AttentionScratch:
@@ -248,11 +267,11 @@ class AttentionScratch:
             kv_nope=self.kv_nope[:tokens],
             q_sparse=self.q_swa.view(-1)[: tokens * SPARSE_HEADS * QK_HEAD_DIM].view(tokens, SPARSE_HEADS, QK_HEAD_DIM),
             q_swa=self.q_swa[:tokens],
-            q_abs_sparse=self.q_abs_swa.view(-1)[: tokens * SPARSE_HEADS * SWA_RECORD_WIDTH].view(
+            q_abs_sparse=self.q_abs_backing[: tokens * SPARSE_HEADS * SWA_RECORD_WIDTH].view(
                 tokens, SPARSE_HEADS, SWA_RECORD_WIDTH
             ),
             q_abs_swa=self.q_abs_swa[:tokens],
-            attended_sparse=self.attended_swa.view(-1)[: tokens * SPARSE_HEADS * KV_LORA_RANK].view(
+            attended_sparse=self.attended_backing[: tokens * SPARSE_HEADS * KV_LORA_RANK].view(
                 tokens, SPARSE_HEADS, KV_LORA_RANK
             ),
             lse_sparse=self.lse_swa.view(-1)[: tokens * SPARSE_HEADS].view(tokens, SPARSE_HEADS),
@@ -272,7 +291,42 @@ class AttentionScratch:
             swa_staged=swa_staged,
             swa_lengths=self.swa_lengths[:rows],
             index=self.index.rows(tokens),
+            q_abs_backing=self.q_abs_backing,
+            attended_backing=self.attended_backing,
         )
+
+    def unabsorbed_staged_split(self, kv_tot: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """Disjoint chronological NoPE and RoPE declaration slices carved from ``swa_staged``."""
+        nope_elems = kv_tot * KV_LORA_RANK
+        rope_elems = kv_tot * QK_ROPE_HEAD_DIM
+        flat = self.swa_staged.view(-1)
+        if nope_elems + rope_elems > flat.numel():
+            raise ValueError(
+                f"unabsorbed SWA staging for {kv_tot} tokens exceeds allocated swa_staged ({flat.numel()} elements)"
+            )
+        return (
+            flat[:nope_elems].view(kv_tot, KV_LORA_RANK),
+            flat[nope_elems : nope_elems + rope_elems].view(kv_tot, QK_ROPE_HEAD_DIM),
+        )
+
+    def unabsorbed_kv_out(self, kv_tot: int) -> torch.Tensor:
+        """Declaration view for expanded unabsorbed SWA ``[kv_tot, H * (D_nope + D_v)]``."""
+        width = SWA_HEADS * (QK_NOPE_HEAD_DIM + V_HEAD_DIM)
+        needed = kv_tot * width
+        if needed > self.q_abs_backing.numel():
+            raise ValueError(
+                f"unabsorbed SWA kv_out for {kv_tot} tokens exceeds allocated backing ({self.q_abs_backing.numel()} elements)"
+            )
+        return self.q_abs_backing[:needed].view(kv_tot, width)
+
+    def unabsorbed_k(self, kv_tot: int) -> torch.Tensor:
+        """Declaration view for packed unabsorbed SWA keys ``[kv_tot, H, D_qk]``."""
+        needed = kv_tot * SWA_HEADS * QK_HEAD_DIM
+        if needed > self.attended_backing.numel():
+            raise ValueError(
+                f"unabsorbed SWA keys for {kv_tot} tokens exceeds allocated backing ({self.attended_backing.numel()} elements)"
+            )
+        return self.attended_backing[:needed].view(kv_tot, SWA_HEADS, QK_HEAD_DIM)
 
     def projected_view(self, tokens: int, width: int) -> torch.Tensor:
         if width == _QKV_BASE_WIDTH:
@@ -606,9 +660,6 @@ def apply_attention_sink(
     return torch.where(live[:, None, None], scaled, 0)
 
 
-_UNABSORBED_SWA_MIN_TOKENS = 256
-
-
 class PreparedSlidingAttention:
     """64-head BF16 sliding-window-512 MLA with unabsorbed varlen prefill and exact FP32 sink."""
 
@@ -755,15 +806,12 @@ class PreparedSlidingAttention:
 
             def _decl(role: str, shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
                 if examples is not None:
-                    return declaration_tensor(examples, f"swa_unabs.{self.kv_tot}.{role}", shape, dtype, device)
+                    return declaration_tensor(examples, f"swa_unabs.{role}", shape, dtype, device)
                 return torch.zeros(shape, dtype=dtype, device=device)
 
-            staged_nope_decl = _decl("staged_nope", (self.kv_tot, KV_LORA_RANK), source.dtype)
-            staged_rope_decl = _decl("staged_rope", (self.kv_tot, QK_ROPE_HEAD_DIM), source.dtype)
-            kv_out_decl = _decl(
-                "kv_out", (self.kv_tot, SWA_HEADS * (QK_NOPE_HEAD_DIM + V_HEAD_DIM)), source.dtype
-            )
-            k_unabs_decl = _decl("k_unabs", (self.kv_tot, SWA_HEADS, QK_HEAD_DIM), source.dtype)
+            staged_nope_decl, staged_rope_decl = scratch.unabsorbed_staged_split(self.kv_tot)
+            kv_out_decl = scratch.unabsorbed_kv_out(self.kv_tot)
+            k_unabs_decl = scratch.unabsorbed_k(self.kv_tot)
             v_unabs_decl = kv_out_decl[:, SWA_HEADS * QK_NOPE_HEAD_DIM :].view(
                 self.kv_tot, SWA_HEADS, V_HEAD_DIM
             )

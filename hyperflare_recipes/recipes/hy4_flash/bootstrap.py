@@ -316,6 +316,7 @@ def prepare_rank(
 
         release_page_cache(manifest.shard_paths)
         release_unused()
+        torch.cuda.empty_cache()
 
     if (
         config.dfly
@@ -716,6 +717,7 @@ def prepare_rank(
 
     metadata_map.clear()
     release_unused()
+    torch.cuda.empty_cache()
 
     def materialize():
         if feature_pool is not None:
