@@ -2776,3 +2776,372 @@ def test_swa_unabsorbed_prefill_parity_split_mxfp8_and_cuda_graph(tmp_path):
             g.replay()
             assert _relative_error(y_buf[:live2], ref_full[chunk : chunk + live2]) < tol
             assert torch.all(y_buf[live2:] == 0)
+
+
+@torch.no_grad()
+def test_swa_verify_64head_strided_mxfp8_and_direct_verify_cuda(tmp_path):
+    """Verify 64-head single-launch strided MXFP8 BMM and direct-ring PreparedSwaMlaVerify on SWA verify graphs."""
+    from hyperflare_recipes.components.swa_mla_prefill import PreparedSwaMlaVerify
+    from hyperflare_recipes.components.weights import quantize_bf16_linear_as_mxfp8
+
+    device = torch.device("cuda:0")
+    cfg = _synthetic_config(tmp_path)
+    rotary = InterleavedMRoPE(cfg, device)
+    weights = _random_attention_weights(SWA_HEADS, device, seed=707)
+    kv_b_raw = weights["kv_b"]
+    kv_b_view = kv_b_raw.view(SWA_HEADS, QK_NOPE_HEAD_DIM + V_HEAD_DIM, KV_LORA_RANK)
+    kv_b_split = torch.cat(
+        (
+            kv_b_view[:, :QK_NOPE_HEAD_DIM].reshape(SWA_HEADS * QK_NOPE_HEAD_DIM, KV_LORA_RANK),
+            kv_b_view[:, QK_NOPE_HEAD_DIM:].reshape(SWA_HEADS * V_HEAD_DIM, KV_LORA_RANK),
+        ),
+        dim=0,
+    ).contiguous()
+    w_mxfp8 = {
+        **weights,
+        "kv_b": quantize_bf16_linear_as_mxfp8(kv_b_split, retain_scale_rows=True),
+        "kv_b_split_layout": True,
+    }
+
+    hist = 520
+    width = 8
+    batch = 4
+    total_tokens = batch * width
+    torch.manual_seed(708)
+    x_seq = (torch.randn(hist + width, HIDDEN_SIZE, device=device, dtype=torch.float32) * 0.2).to(torch.bfloat16)
+    ref_seq = _reference_mla_attention(x_seq, weights, rotary, heads=SWA_HEADS, indexed=False, window=SWA_WINDOW)
+
+    pool = ContinuationPool.allocate(cfg, 6, 8, device, dfly=False)
+    arena = ScratchArena(device)
+    with RecordedPreparationSession(
+        device=device,
+        checkpoint="swa-verify-64h-mxfp8",
+        workload_schema="swa-verify-64h",
+        numerical_policy="default",
+        autotune_effort="off",
+    ) as sess:
+        sess.register_scratch(arena)
+        m_pre = Metadata.allocate(hist, 1, 8, device, max_query_tokens=hist)
+        sc_pre = AttentionScratch.allocate(hist, 1, hist, device)
+        prefill = PreparedSlidingAttention(
+            2, w_mxfp8, torch.zeros(hist, HIDDEN_SIZE, dtype=torch.bfloat16, device=device),
+            sc_pre, m_pre, pool, rotary, mode="prefill", eps=1e-5, session=sess, name="swa_pre", workspace=arena,
+        )
+        m_ver = Metadata.allocate(total_tokens, batch, 8, device, max_query_tokens=width)
+        sc_ver = AttentionScratch.allocate(total_tokens, batch, width, device)
+        verify = PreparedSlidingAttention(
+            2, w_mxfp8, torch.zeros(total_tokens, HIDDEN_SIZE, dtype=torch.bfloat16, device=device),
+            sc_ver, m_ver, pool, rotary, mode="verify", eps=1e-5, session=sess, name="swa_ver", workspace=arena,
+        )
+        assert not isinstance(verify.query_absorption, tuple)
+        assert not isinstance(verify.value_expansion, tuple)
+        assert verify.use_direct_verify is True
+        assert isinstance(verify.attention, PreparedSwaMlaVerify)
+        sess.tune()
+
+        # Seed ring history for active rows 1 and 2 via prefill.
+        for state_row in (1, 2):
+            m_seed = _single_request_metadata(list(range(hist)), start=0, state_row=state_row, pages=8, device=device)
+            prefill(x_seq[:hist], m_seed)
+
+        # Build a 4-row verify batch: rows 0 & 1 active (state_rows 1 & 2), rows 2 & 3 inactive (state_row 0).
+        m_run = Metadata.allocate(total_tokens, batch, 8, device, max_query_tokens=width)
+        m_run.state_rows.copy_(torch.tensor([1, 2, 0, 0], dtype=torch.int32, device=device))
+        m_run.starts.copy_(torch.tensor([hist, hist, 0, 0], dtype=torch.int32, device=device))
+        m_run.lengths.copy_(torch.tensor([width, width, 0, 0], dtype=torch.int32, device=device))
+        m_run.query_start_loc.copy_(torch.tensor([0, width, 2 * width, 2 * width, 2 * width], dtype=torch.int32, device=device))
+        pos = torch.full((total_tokens,), -1, dtype=torch.int64, device=device)
+        pos[:width] = torch.arange(hist, hist + width, dtype=torch.int64, device=device)
+        pos[width : 2 * width] = torch.arange(hist, hist + width, dtype=torch.int64, device=device)
+        m_run.positions.copy_(pos)
+        req = torch.zeros((total_tokens,), dtype=torch.int32, device=device)
+        req[width : 2 * width] = 1
+        m_run.requests.copy_(req)
+        m_run.live_counts.fill_(2 * width)
+
+        x_ver = torch.zeros(total_tokens, HIDDEN_SIZE, dtype=torch.bfloat16, device=device)
+        x_ver[:width].copy_(x_seq[hist:])
+        x_ver[width : 2 * width].copy_(x_seq[hist:])
+
+        out_v, _, _ = verify(x_ver, m_run)
+        assert _relative_error(out_v[:width], ref_seq[hist:]) < 0.05
+        assert _relative_error(out_v[width : 2 * width], ref_seq[hist:]) < 0.05
+        assert torch.all(out_v[2 * width :] == 0)
+
+        # Verify compiled CUDA graph capture and replay.
+        y_buf = torch.empty_like(x_ver)
+
+        def _step():
+            y_buf.copy_(verify(x_ver, m_run)[0])
+
+        compiled_fn = compile_forward(_step)
+        compiled_fn()
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            compiled_fn()
+        y_buf.zero_()
+        g.replay()
+        assert _relative_error(y_buf[:width], ref_seq[hist:]) < 0.05
+        assert _relative_error(y_buf[width : 2 * width], ref_seq[hist:]) < 0.05
+        assert torch.all(y_buf[2 * width :] == 0)
+
+
+@torch.no_grad()
+def test_dfly21_split_lc_gate_up_parity_bf16_and_mxfp8_cuda(tmp_path):
+    """Verify hoisted split lc_gate_up_hidden + lc_gate_up_embed matches monolithic lc_gate_up across 7 steps."""
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from hyperflare_recipes.components.weights import MLPWeights, quantize_bf16_linear_as_mxfp8
+    from hyperflare_recipes.recipes.hy4_flash.dfly import PreparedDFlyDraft
+    from hyperflare_recipes.recipes.hy4_flash.weights import DFlyLayerWeights, DFlyWeights
+
+    device = torch.device("cuda:0")
+    raw = {
+        "model_type": "hy_v4_flash",
+        "dfly_num_hidden_layers": 5,
+        "dfly_intermediate_size": 1024,
+        "dfly_block_size": 8,
+        "dfly_rms_norm_eps": 1e-5,
+        "dfly_mask_token_id": 120009,
+        "dfly_target_kv_layers": [25, 29, 33, 37, 41],
+        "dfly_target_index_layer": [25, 29, 33, 37, 41],
+        "dfly_target_index_topk": 2048,
+        "dfly_mtp_fusion": "fuse012",
+        "dfly_use_mtp_fuse012": True,
+        "dfly_enable_hidden_correction": False,
+        "dfly_enable_logit_correction": True,
+        "dfly_logit_correction_rank": 128,
+        "dfly_logit_correction_intermediate_size": 1024,
+        "dfly_logit_correction_num_slots": 7,
+        "dfly_sample_from_anchor": True,
+        "dfly_has_own_lm_head": False,
+        "dfly_mlp_type": "dense",
+        "dfly_enable_ihc": False,
+        "dfly_attn_post_proj_norm": True,
+        "text_config": {
+            "vocab_size": 120832,
+            "hidden_size": HIDDEN_SIZE,
+            "num_hidden_layers": 42,
+            "hc_mult": 4,
+            "hc_eps": 1e-6,
+            "hc_magnitude": 2.0,
+            "rms_norm_eps": 1e-5,
+            "q_lora_rank": Q_LORA_RANK,
+            "kv_lora_rank": KV_LORA_RANK,
+            "qk_nope_head_dim": QK_NOPE_HEAD_DIM,
+            "qk_rope_head_dim": QK_ROPE_HEAD_DIM,
+            "v_head_dim": V_HEAD_DIM,
+            "num_attention_heads": SPARSE_HEADS,
+            "swa_num_attention_heads": SWA_HEADS,
+            "sliding_window": SWA_WINDOW,
+            "n_routed_experts": 512,
+            "num_experts_per_tok": 16,
+            "routed_expert_hidden_size": 1536,
+            "moe_intermediate_size": 1536,
+            "intermediate_size": 13824,
+            "routed_scaling_factor": 3.998,
+            "norm_topk_prob": True,
+            "swiglu_limit": 10.0,
+            "eos_token_id": 120025,
+            "pad_token_id": 120002,
+            "engram_pad_id": 120002,
+            "engram_seed": 0,
+            "engram_layer_ids": [2, 12, 22, 32],
+            "engram_layer_head_vocab_sizes": {
+                "2": [[16] * 8, [16] * 8],
+                "12": [[16] * 8, [16] * 8],
+                "22": [[16] * 8, [16] * 8],
+                "32": [[16] * 8, [16] * 8],
+            },
+            "layer_types": ["indexed_attention", "indexed_attention"]
+            + ["sliding_attention", "sliding_attention", "sliding_attention", "indexed_attention"] * 10,
+            "rope_parameters": {
+                "indexed_attention": {"rope_theta": 10000000.0, "mrope_section": [12, 10, 10]},
+                "sliding_attention": {"rope_theta": 10000.0, "mrope_section": [12, 10, 10]},
+            },
+        },
+    }
+    (tmp_path / "config.json").write_text(json.dumps(raw))
+    cfg = ModelConfig.load(tmp_path)
+    gen = torch.Generator(device=device).manual_seed(4242)
+    bf16 = lambda *s, scale=0.05: (torch.randn(s, generator=gen, device=device) * scale).to(torch.bfloat16)
+
+    layer0 = DFlyLayerWeights(
+        attention=_random_attention_weights(SPARSE_HEADS, device, seed=4243),
+        mlp=MLPWeights(gate_up=bf16(2 * 1024, HIDDEN_SIZE), down=bf16(HIDDEN_SIZE, 1024)),
+        input_norm=torch.ones(HIDDEN_SIZE, dtype=torch.bfloat16, device=device),
+        post_attn_norm=torch.ones(HIDDEN_SIZE, dtype=torch.bfloat16, device=device),
+    )
+    lc_full = bf16(2 * 1024, 2 * HIDDEN_SIZE)
+    lc_h = lc_full[:, :HIDDEN_SIZE].contiguous()
+    lc_e = lc_full[:, HIDDEN_SIZE:].contiguous()
+
+    base_draft_w = DFlyWeights(
+        layers=(layer0,) * 5,
+        final_norm=torch.ones(HIDDEN_SIZE, dtype=torch.bfloat16, device=device),
+        mtp_enorm=torch.ones(HIDDEN_SIZE, dtype=torch.bfloat16, device=device),
+        mtp_hnorm=torch.ones(HIDDEN_SIZE, dtype=torch.bfloat16, device=device),
+        mtp_eh_proj=bf16(HIDDEN_SIZE, 2 * HIDDEN_SIZE),
+        mtp_gate=bf16(HIDDEN_SIZE, scale=0.3),
+        mtp_gate1=bf16(HIDDEN_SIZE, scale=0.2),
+        mtp_gate2=bf16(HIDDEN_SIZE, scale=0.1),
+        lc_hidden_norm=torch.ones(HIDDEN_SIZE, dtype=torch.bfloat16, device=device),
+        lc_embed_norm=torch.ones(HIDDEN_SIZE, dtype=torch.bfloat16, device=device),
+        lc_gate_up=lc_full,
+        lc_down=bf16(128, 1024),
+        lc_out_proj=bf16(120832, 128),
+        lc_slot_scale=torch.linspace(0.6, 1.3, 7, dtype=torch.bfloat16, device=device),
+    )
+    embedding = bf16(120832, HIDDEN_SIZE, scale=0.1)
+    head = bf16(120832, HIDDEN_SIZE, scale=0.02)
+    pool = ContinuationPool.allocate(cfg, 3, 4, device, dfly=True)
+
+    batch, verify_width = 4, 8
+    step_hiddens = bf16(7, batch, HIDDEN_SIZE, scale=0.3)
+    base_logits = bf16(7, batch, 120832, scale=0.2)
+    prev_toks = torch.randint(0, 1000, (7, batch), device=device, dtype=torch.int64)
+
+    for label, w_mono, w_split, tol in (
+        (
+            "bf16",
+            base_draft_w,
+            replace(base_draft_w, lc_gate_up=None, lc_gate_up_hidden=lc_h, lc_gate_up_embed=lc_e),
+            1e-2,
+        ),
+        (
+            "mxfp8",
+            replace(base_draft_w, lc_gate_up=quantize_bf16_linear_as_mxfp8(lc_full, retain_scale_rows=False)),
+            replace(
+                base_draft_w,
+                lc_gate_up=None,
+                lc_gate_up_hidden=quantize_bf16_linear_as_mxfp8(lc_h, retain_scale_rows=False),
+                lc_gate_up_embed=quantize_bf16_linear_as_mxfp8(lc_e, retain_scale_rows=False),
+            ),
+            1e-2,
+        ),
+    ):
+        arena = ScratchArena(device)
+        with RecordedPreparationSession(
+            device=device,
+            checkpoint=f"dfly-split-lc-{label}",
+            workload_schema="dfly-split-lc",
+            numerical_policy="default",
+            autotune_effort="off",
+        ) as sess:
+            sess.register_scratch(arena)
+            d_mono = PreparedDFlyDraft(
+                SimpleNamespace(config=cfg, shard=TensorParallelShard(0, 1), embedding=embedding, head=head, draft=w_mono),
+                pool, batch=batch, width=verify_width, session=sess, name=f"mono_{label}", workspace=arena, max_cache_pages=4,
+            )
+            d_split = PreparedDFlyDraft(
+                SimpleNamespace(config=cfg, shard=TensorParallelShard(0, 1), embedding=embedding, head=head, draft=w_split),
+                pool, batch=batch, width=verify_width, session=sess, name=f"split_{label}", workspace=arena, max_cache_pages=4,
+            )
+            sess.tune()
+            gu_h = d_split.prepare_logit_correction_hidden(step_hiddens)
+            assert gu_h is not None and gu_h.shape == (7, batch, 2 * 1024)
+            for s in range(7):
+                ref_lg = d_mono.correct_step_logits(base_logits[s], step_hiddens[s], prev_toks[s], s)
+                got_lg = d_split.correct_step_logits(base_logits[s], step_hiddens[s], prev_toks[s], s, gu_hidden=gu_h[s])
+                assert _relative_error(got_lg, ref_lg) < tol, f"{label} step {s} rel={_relative_error(got_lg, ref_lg)}"
+
+
+@torch.no_grad()
+def test_swa_direct_verify_splitk_and_edge_cases_cuda():
+    """Verify PreparedSwaMlaVerify across split-K modes (1/2/8), non-pow2 width, empty/wrapped rings, and CUDA graphs."""
+    from types import SimpleNamespace
+    from hyperflare_recipes.components.swa_mla_prefill import PreparedSwaMlaVerify, stage_swa_ring
+
+    device = torch.device("cuda:0")
+    gen = torch.Generator(device=device).manual_seed(7777)
+
+    def _ref_fp32(q, win, kv_new, sink, state_rows, starts, cu_q, q_lens, max_w):
+        rows = starts.numel()
+        tokens, heads, d_qk = q.shape
+        d_nope = KV_LORA_RANK
+        stage_len = ((SWA_WINDOW - 1 + max_w + 63) // 64) * 64
+        staged = torch.empty((rows, stage_len, d_qk), dtype=torch.bfloat16, device=device)
+        stage_swa_ring(win, kv_new, staged, state_rows, starts, cu_q, q_lens, SWA_WINDOW)
+        out = torch.zeros((tokens, heads, d_nope), dtype=torch.float32, device=device)
+        for b in range(rows):
+            sr = int(state_rows[b].item())
+            ql = int(q_lens[b].item())
+            if sr <= 0 or ql <= 0:
+                continue
+            c0 = int(cu_q[b].item())
+            st = int(starts[b].item())
+            hl = max(0, min(st, SWA_WINDOW - 1))
+            kv_b = staged[b, : hl + ql].float()
+            for wi in range(ql):
+                key_end = hl + wi
+                key_start = max(0, key_end - (SWA_WINDOW - 1))
+                scores = (q[c0 + wi].float() @ kv_b[key_start : key_end + 1].T) * MLA_SCALE
+                m_val = torch.maximum(scores.amax(dim=-1, keepdim=True), sink[:, None])
+                e_s = torch.exp(scores - m_val)
+                e_sink = torch.exp(sink[:, None] - m_val)
+                probs = e_s / (e_s.sum(dim=-1, keepdim=True) + e_sink)
+                out[c0 + wi] = probs @ kv_b[key_start : key_end + 1, :d_nope]
+        return out
+
+    # Cover split_k=8 (B=1 W=8), split_k=2 (B=4 W=8), split_k=1 (B=8 W=8), and non-pow2 W=6 (B=3 W=6).
+    cases = (
+        (1, 8, [8], [1], [1024], 1.2, 8),
+        (4, 8, [8, 0, 5, 8], [1, 2, 3, 0], [1024, 500, 0, 511], 1.5, 2),
+        (8, 8, [8, 0, 6, 8, 3, 8, 0, 8], [1, 2, 3, 0, 5, 6, 7, 8], [1024, 10, 0, 512, 17, 511, 0, 2048], 1.2, 1),
+        (3, 6, [6, 0, 4], [1, 2, 3], [0, 100, 777], 1.0, 2),
+    )
+    for rows, max_w, q_lens_list, state_rows_list, starts_list, std, expected_sk in cases:
+        tokens = rows * max_w
+        q = (torch.randn((tokens, SWA_HEADS, SWA_WINDOW + QK_ROPE_HEAD_DIM), generator=gen, device=device) * std).to(torch.bfloat16)
+        win = (torch.randn((rows + 2, SWA_WINDOW, SWA_WINDOW + QK_ROPE_HEAD_DIM), generator=gen, device=device) * std).to(torch.bfloat16)
+        kv_new = (torch.randn((tokens, SWA_WINDOW + QK_ROPE_HEAD_DIM), generator=gen, device=device) * std).to(torch.bfloat16)
+        sink = torch.randn((SWA_HEADS,), generator=gen, dtype=torch.float32, device=device) * 2.0 + 2.0
+
+        q_lens = torch.tensor(q_lens_list, dtype=torch.int32, device=device)
+        state_rows = torch.tensor(state_rows_list, dtype=torch.int64, device=device)
+        starts = torch.tensor(starts_list, dtype=torch.int64, device=device)
+        cu_q = torch.zeros(rows + 1, dtype=torch.int32, device=device)
+        cu_q[1:] = torch.cumsum(q_lens, dim=0)
+        meta = SimpleNamespace(
+            state_rows=state_rows,
+            starts=starts,
+            query_start_loc=cu_q,
+            lengths=q_lens,
+            max_query_tokens=max_w,
+        )
+        out_decl = torch.empty((tokens, SWA_HEADS, KV_LORA_RANK), dtype=torch.bfloat16, device=device)
+        op = PreparedSwaMlaVerify(
+            q, win, kv_new, sink, out_decl, meta, scale=MLA_SCALE, window_size=SWA_WINDOW
+        ).functional()
+        assert op.split_k == expected_sk
+
+        ref = _ref_fp32(q, win, kv_new, sink, state_rows, starts, cu_q, q_lens, max_w)
+        got_eager = op(q, kv_new, meta, window=win)
+        assert torch.isfinite(got_eager).all()
+        assert _relative_error(got_eager, ref) < 0.005, f"eager B={rows} W={max_w} rel={_relative_error(got_eager, ref)}"
+        # Verify dead / null-state_row tokens are exact zero.
+        for b in range(rows):
+            if state_rows_list[b] <= 0 and q_lens_list[b] > 0:
+                c0 = int(cu_q[b].item())
+                assert torch.all(got_eager[c0 : c0 + q_lens_list[b]] == 0)
+        live_tot = int(cu_q[rows].item())
+        assert torch.all(got_eager[live_tot:] == 0)
+
+        # Verify compiled CUDA graph capture + replay parity.
+        buf = torch.full_like(got_eager, float("nan"))
+
+        def _step():
+            buf.copy_(op(q, kv_new, meta, window=win))
+
+        compiled = compile_forward(_step)
+        compiled()
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            compiled()
+        buf.fill_(float("nan"))
+        g.replay()
+        torch.cuda.synchronize(device)
+        assert torch.isfinite(buf).all()
+        assert _relative_error(buf, ref) < 0.005, f"graph B={rows} W={max_w} rel={_relative_error(buf, ref)}"
+        assert torch.all(buf[live_tot:] == 0)
+

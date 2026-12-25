@@ -24,6 +24,7 @@ from ignition.preparation.tensor_metadata import record_numeric_tensor
 from .config import (
     ENGRAM_HEADS,
     HC_MULT,
+    HIDDEN_SIZE,
     KV_LORA_RANK,
     ModelConfig,
     QK_NOPE_HEAD_DIM,
@@ -77,7 +78,8 @@ class DFlyLayerWeights:
     "layers", "final_norm", "mtp_enorm", "mtp_hnorm", "mtp_eh_proj", "mtp_gate",
     "mtp_gate1", "mtp_gate2",
     "hc_hidden_norm", "hc_embed_norm", "hc_gate_up", "hc_down",
-    "lc_hidden_norm", "lc_embed_norm", "lc_gate_up", "lc_down", "lc_out_proj", "lc_slot_scale",
+    "lc_hidden_norm", "lc_embed_norm", "lc_gate_up", "lc_gate_up_hidden", "lc_gate_up_embed",
+    "lc_down", "lc_out_proj", "lc_slot_scale",
     "confidence_weight", "confidence_bias", "draft_head",
 ))
 @dataclass(frozen=True)
@@ -97,6 +99,8 @@ class DFlyWeights:
     lc_hidden_norm: torch.Tensor | None = None
     lc_embed_norm: torch.Tensor | None = None
     lc_gate_up: object | None = None
+    lc_gate_up_hidden: object | None = None
+    lc_gate_up_embed: object | None = None
     lc_down: object | None = None
     lc_out_proj: object | None = None
     lc_slot_scale: torch.Tensor | None = None
@@ -452,6 +456,45 @@ class Hy4WeightLoader(DirectWeightLoader):
                 )
         return self._expert_scale_scratch
 
+    def _load_split_lc_gate_up(self, gate_prefix: str, up_prefix: str, *, allow: bool, bf12: bool = False):
+        """Split DFly2.1 logit-correction gate/up weights into hidden and prev-embed halves.
+
+        Splitting at ``HIDDEN_SIZE`` (an exact 32-element MXFP8 group boundary) lets DFly2.1
+        compute the hidden contribution once for all draft steps before the sequential loop
+        with zero weight duplication and identical MXFP8 group quantization.
+        """
+        if self.linear_format(gate_prefix) != "bfloat16" or self.linear_format(up_prefix) != "bfloat16":
+            return None, None
+        g_shape = tuple(int(v) for v in self._sources[f"{gate_prefix}.weight"].shape)
+        u_shape = tuple(int(v) for v in self._sources[f"{up_prefix}.weight"].shape)
+        if g_shape[1] != 2 * HIDDEN_SIZE or u_shape[1] != 2 * HIDDEN_SIZE:
+            return None, None
+        gate_w = self.load_linear(gate_prefix, temporary=True)
+        up_w = self.load_linear(up_prefix, temporary=True)
+        hidden_part = torch.cat((gate_w[:, :HIDDEN_SIZE], up_w[:, :HIDDEN_SIZE]), dim=0).contiguous()
+        embed_part = torch.cat((gate_w[:, HIDDEN_SIZE:], up_w[:, HIDDEN_SIZE:]), dim=0).contiguous()
+        del gate_w, up_w
+        rows = hidden_part.shape[0]
+        if bf12 and rows % 16 == 0 and HIDDEN_SIZE % 128 == 0:
+            from hyperflare_recipes.components.bf12_csr import pack_bf12_csr_head
+
+            h_out = pack_bf12_csr_head(hidden_part)
+            del hidden_part
+            e_out = pack_bf12_csr_head(embed_part)
+            del embed_part
+            return h_out, e_out
+        if allow and rows % 8 == 0 and HIDDEN_SIZE % 32 == 0:
+            h_out = quantize_bf16_linear_as_mxfp8(hidden_part, retain_scale_rows=False)
+            del hidden_part
+            e_out = quantize_bf16_linear_as_mxfp8(embed_part, retain_scale_rows=False)
+            del embed_part
+            return h_out, e_out
+        h_out = persistent_copy(hidden_part)
+        del hidden_part
+        e_out = persistent_copy(embed_part)
+        del embed_part
+        return h_out, e_out
+
     def _same_linear_format(self, prefixes: Sequence[str]) -> bool:
         return len({self.linear_format(p) for p in prefixes}) == 1
 
@@ -755,15 +798,23 @@ class Hy4WeightLoader(DirectWeightLoader):
                 bf12=bf12,
             )
             hc_down = self._load_opt_mxfp8(f"{dp}.hidden_correction.down_proj", allow=allow, bf12=bf12)
-        lc_hidden_norm = lc_embed_norm = lc_gate_up = lc_down = lc_out_proj = lc_slot_scale = None
+        lc_hidden_norm = lc_embed_norm = lc_gate_up = lc_gate_up_hidden = lc_gate_up_embed = None
+        lc_down = lc_out_proj = lc_slot_scale = None
         if draft_cfg.enable_logit_correction:
             lc_hidden_norm = self.load_tensor(f"{dp}.logit_correction.hidden_norm.weight")
             lc_embed_norm = self.load_tensor(f"{dp}.logit_correction.embed_norm.weight")
-            lc_gate_up = self._load_opt_mxfp8_group(
-                (f"{dp}.logit_correction.gate_proj", f"{dp}.logit_correction.up_proj"),
+            lc_gate_up_hidden, lc_gate_up_embed = self._load_split_lc_gate_up(
+                f"{dp}.logit_correction.gate_proj",
+                f"{dp}.logit_correction.up_proj",
                 allow=allow,
                 bf12=bf12,
             )
+            if lc_gate_up_hidden is None:
+                lc_gate_up = self._load_opt_mxfp8_group(
+                    (f"{dp}.logit_correction.gate_proj", f"{dp}.logit_correction.up_proj"),
+                    allow=allow,
+                    bf12=bf12,
+                )
             lc_down = self._load_opt_mxfp8(f"{dp}.logit_correction.down_proj", allow=allow, bf12=bf12)
             lc_out_proj = self._load_opt_mxfp8(f"{dp}.logit_correction.out_proj", allow=allow, bf12=bf12)
             slot_scale_key = f"{dp}.logit_correction.slot_scale"
@@ -807,6 +858,8 @@ class Hy4WeightLoader(DirectWeightLoader):
             lc_hidden_norm=lc_hidden_norm,
             lc_embed_norm=lc_embed_norm,
             lc_gate_up=lc_gate_up,
+            lc_gate_up_hidden=lc_gate_up_hidden,
+            lc_gate_up_embed=lc_gate_up_embed,
             lc_down=lc_down,
             lc_out_proj=lc_out_proj,
             lc_slot_scale=lc_slot_scale,

@@ -25,6 +25,7 @@ from hyperflare_recipes.components.sparse_mla import (
 )
 from hyperflare_recipes.components.swa_mla_prefill import (
     PreparedSwaMlaPrefill,
+    PreparedSwaMlaVerify,
     commit_swa_ring,
     pack_swa_unabsorbed_k,
     stage_swa_ring,
@@ -584,19 +585,14 @@ class PreparedSparseAttention:
         q_raw = self.q_b(q_resid).view(tokens, SPARSE_HEADS, QK_HEAD_DIM)
         q_nope, q_rope = q_raw.split((QK_NOPE_HEAD_DIM, QK_ROPE_HEAD_DIM), dim=-1)
         q_rope_rot = self.rotary.apply(q_rope, cos, sin)
-        if self.quantized_kv_b:
-            q_abs_nope = self.query_absorption(q_nope.transpose(0, 1).contiguous()).transpose(0, 1)
-            q_absorbed = torch.cat((q_abs_nope, q_rope_rot), dim=-1).contiguous()
-            del q_abs_nope, q_rope_rot, q_raw, q_nope, q_rope
-        else:
-            q_absorbed = torch.empty((tokens, SPARSE_HEADS, SWA_RECORD_WIDTH), dtype=dtype, device=source.device)
-            q_absorbed[:, :, KV_LORA_RANK:].copy_(q_rope_rot)
-            del q_rope_rot
-            self.query_absorption(
-                q_nope.transpose(0, 1),
-                output=q_absorbed[:, :, :KV_LORA_RANK].transpose(0, 1),
-            )
-            del q_raw, q_nope, q_rope
+        q_absorbed = torch.empty((tokens, SPARSE_HEADS, SWA_RECORD_WIDTH), dtype=dtype, device=source.device)
+        q_absorbed[:, :, KV_LORA_RANK:].copy_(q_rope_rot)
+        del q_rope_rot
+        self.query_absorption(
+            q_nope.transpose(0, 1),
+            output=q_absorbed[:, :, :KV_LORA_RANK].transpose(0, 1),
+        )
+        del q_raw, q_nope, q_rope
 
         physical, selected_lengths, pending_record, pools = self.indexer(
             source,
@@ -628,14 +624,10 @@ class PreparedSparseAttention:
                 attended = torch.where(live[:, None, None], attended, 0)
             del q_absorbed
 
-            if self.quantized_kv_b:
-                expanded = self.value_expansion(attended.transpose(0, 1).contiguous()).transpose(0, 1).reshape(tokens, -1)
-                del attended
-            else:
-                expanded_buf = torch.empty((tokens, SPARSE_HEADS, V_HEAD_DIM), dtype=dtype, device=source.device)
-                self.value_expansion(attended.transpose(0, 1), output=expanded_buf.transpose(0, 1))
-                del attended
-                expanded = expanded_buf.view(tokens, -1)
+            expanded_buf = torch.empty((tokens, SPARSE_HEADS, V_HEAD_DIM), dtype=dtype, device=source.device)
+            self.value_expansion(attended.transpose(0, 1), output=expanded_buf.transpose(0, 1))
+            del attended
+            expanded = expanded_buf.view(tokens, -1)
 
         if gate is None:
             gate = self.gate_proj(source)
@@ -786,9 +778,10 @@ class PreparedSlidingAttention:
         )
 
         if self.use_unabsorbed:
+            self.use_direct_verify = False
             self.quantized_kv_b = not isinstance(kv_b_weight, torch.Tensor)
-            self.query_absorption = ()
-            self.value_expansion = ()
+            self.query_absorption = None
+            self.value_expansion = None
             self.attention = None
             if kv_b_split_layout:
                 kv_b_split = kv_b_weight
@@ -870,57 +863,45 @@ class PreparedSlidingAttention:
             kv_b_weight, SWA_HEADS, split_layout=kv_b_split_layout
         )
         self.quantized_kv_b = batched_cls is BatchedQuantizedProjection
-        # b12x MXFP8 batched GEMM qualifies batch sizes {8, 16, 32}; partition 64 SWA
-        # heads into two 32-head groups sharing the same packed MXFP8 weight storage.
-        if self.quantized_kv_b:
-            half = SWA_HEADS // 2
-            self.query_absorption = tuple(
-                batched_cls(
-                    scratch.q_swa[:, h0:h1, :QK_NOPE_HEAD_DIM].transpose(0, 1),
-                    (absorb_w[0][h0:h1], absorb_w[1][h0:h1]),
-                    scratch.q_abs_swa[:, h0:h1, :KV_LORA_RANK].transpose(0, 1),
-                    major="n",
-                    session=session,
-                    name=f"{name}.absorb_query{idx}",
-                ).functional(session=session)
-                for idx, (h0, h1) in enumerate(((0, half), (half, SWA_HEADS)))
-            )
-            self.value_expansion = tuple(
-                batched_cls(
-                    scratch.attended_swa[:, h0:h1].transpose(0, 1),
-                    (expand_w[0][h0:h1], expand_w[1][h0:h1]),
-                    scratch.expanded_swa[:, h0:h1].transpose(0, 1),
-                    major="k",
-                    session=session,
-                    name=f"{name}.expand_value{idx}",
-                ).functional(session=session)
-                for idx, (h0, h1) in enumerate(((0, half), (half, SWA_HEADS)))
-            )
-        else:
-            self.query_absorption = (
-                batched_cls(
-                    scratch.q_swa[:, :, :QK_NOPE_HEAD_DIM].transpose(0, 1),
-                    absorb_w,
-                    scratch.q_abs_swa[:, :, :KV_LORA_RANK].transpose(0, 1),
-                    major="n",
-                    session=session,
-                    name=f"{name}.absorb_query",
-                ).functional(session=session),
-            )
-            self.value_expansion = (
-                batched_cls(
-                    scratch.attended_swa.transpose(0, 1),
-                    expand_w,
-                    scratch.expanded_swa.transpose(0, 1),
-                    major="k",
-                    session=session,
-                    name=f"{name}.expand_value",
-                ).functional(session=session),
-            )
+        self.query_absorption = batched_cls(
+            scratch.q_swa[:, :, :QK_NOPE_HEAD_DIM].transpose(0, 1),
+            absorb_w,
+            scratch.q_abs_swa[:, :, :KV_LORA_RANK].transpose(0, 1),
+            major="n",
+            session=session,
+            name=f"{name}.absorb_query",
+        ).functional(session=session)
+        self.value_expansion = batched_cls(
+            scratch.attended_swa.transpose(0, 1),
+            expand_w,
+            scratch.expanded_swa.transpose(0, 1),
+            major="k",
+            session=session,
+            name=f"{name}.expand_value",
+        ).functional(session=session)
 
+        self.use_direct_verify = (
+            mode in ("decode", "verify")
+            and 1 <= self.max_query_tokens <= 16
+            and tokens == rows * self.max_query_tokens
+        )
         if mode == "prefill":
             kv_decl = scratch.projected_fused[: tokens * SWA_RECORD_WIDTH].view(tokens, SWA_RECORD_WIDTH)
             self.attention = PreparedSwaMlaPrefill(
+                scratch.q_abs_swa,
+                self.window,
+                kv_decl,
+                self.sink,
+                scratch.attended_swa,
+                metadata,
+                scale=MLA_SCALE,
+                window_size=SWA_WINDOW,
+                session=session,
+                name=f"{name}.attention",
+            ).functional(session=session)
+        elif self.use_direct_verify:
+            kv_decl = scratch.projected_fused[: tokens * SWA_RECORD_WIDTH].view(tokens, SWA_RECORD_WIDTH)
+            self.attention = PreparedSwaMlaVerify(
                 scratch.q_abs_swa,
                 self.window,
                 kv_decl,
@@ -947,7 +928,7 @@ class PreparedSlidingAttention:
             staged_pages = scratch.swa_staged.view(rows * self.pages_per_row, SWA_PAGE_SIZE, SWA_RECORD_WIDTH)
             caps = dense_mla.Caps(
                 device=device,
-                mode="decode" if mode == "decode" else "extend",
+                mode="decode" if mode == "decode" else "verify",
                 kv_dtype=torch.bfloat16,
                 q_dtype=torch.bfloat16,
                 num_q_heads=SWA_HEADS,
@@ -1076,26 +1057,21 @@ class PreparedSlidingAttention:
             output = projected_out if self.post_proj_norm is None else self.post_proj_norm(projected_out)
             return output, commit_record, None
 
-        if self.quantized_kv_b:
-            half = SWA_HEADS // 2
-            q_lo = self.query_absorption[0](q_nope[:, :half].transpose(0, 1).contiguous()).transpose(0, 1)
-            q_hi = self.query_absorption[1](q_nope[:, half:].transpose(0, 1).contiguous()).transpose(0, 1)
-            q_abs_nope = torch.cat((q_lo, q_hi), dim=1)
-            q_absorbed = torch.cat((q_abs_nope, q_rope_rot), dim=-1).contiguous()
-            del q_lo, q_hi, q_abs_nope, q_rope_rot, q_raw, q_nope, q_rope
-        else:
-            q_absorbed = torch.empty((tokens, SWA_HEADS, SWA_RECORD_WIDTH), dtype=dtype, device=source.device)
-            q_absorbed[:, :, KV_LORA_RANK:].copy_(q_rope_rot)
-            del q_rope_rot
-            self.query_absorption[0](
-                q_nope.transpose(0, 1),
-                output=q_absorbed[:, :, :KV_LORA_RANK].transpose(0, 1),
-            )
-            del q_raw, q_nope, q_rope
+        q_absorbed = torch.empty((tokens, SWA_HEADS, SWA_RECORD_WIDTH), dtype=dtype, device=source.device)
+        q_absorbed[:, :, KV_LORA_RANK:].copy_(q_rope_rot)
+        del q_rope_rot
+        self.query_absorption(
+            q_nope.transpose(0, 1),
+            output=q_absorbed[:, :, :KV_LORA_RANK].transpose(0, 1),
+        )
+        del q_raw, q_nope, q_rope
 
-        if self.mode == "prefill":
+        if self.mode == "prefill" or self.use_direct_verify:
             attended = self.attention(q_absorbed, kv_record, m, window=self.window)
-            live = ring_write_slots = None
+            if swa_plan is None:
+                live = ring_write_slots = None
+            else:
+                _, live, ring_write_slots = swa_plan
         else:
             # Stage up to 511 prior ring tokens (evict_first) plus this step's KV records directly into
             # chronological order in one fused Triton pass without intermediate copies.
@@ -1150,17 +1126,10 @@ class PreparedSlidingAttention:
             commit_record = None
         del kv_record
 
-        if self.quantized_kv_b:
-            half = SWA_HEADS // 2
-            e_lo = self.value_expansion[0](attended[:, :half].transpose(0, 1).contiguous()).transpose(0, 1)
-            e_hi = self.value_expansion[1](attended[:, half:].transpose(0, 1).contiguous()).transpose(0, 1)
-            expanded = torch.cat((e_lo, e_hi), dim=1).reshape(tokens, -1)
-            del e_lo, e_hi, attended
-        else:
-            expanded_buf = torch.empty((tokens, SWA_HEADS, V_HEAD_DIM), dtype=dtype, device=source.device)
-            self.value_expansion[0](attended.transpose(0, 1), output=expanded_buf.transpose(0, 1))
-            del attended
-            expanded = expanded_buf.view(tokens, -1)
+        expanded_buf = torch.empty((tokens, SWA_HEADS, V_HEAD_DIM), dtype=dtype, device=source.device)
+        self.value_expansion(attended.transpose(0, 1), output=expanded_buf.transpose(0, 1))
+        del attended
+        expanded = expanded_buf.view(tokens, -1)
 
         if gate is None:
             gate = self.gate_proj(source)

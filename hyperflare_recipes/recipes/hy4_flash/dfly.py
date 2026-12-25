@@ -135,6 +135,7 @@ class DFlyScratch:
     corr_gate_up: torch.Tensor
     corr_inter: torch.Tensor
     hc_out: torch.Tensor | None
+    lc_gu_hidden: torch.Tensor | None
     lc_low: torch.Tensor | None
     lc_delta: torch.Tensor | None
     step_hidden: torch.Tensor
@@ -190,6 +191,7 @@ class DFlyScratch:
             corr_gate_up=zeros(batch, 2 * corr_w),
             corr_inter=zeros(batch, corr_w),
             hc_out=zeros(batch, HIDDEN_SIZE) if logit_correction_rank is None else None,
+            lc_gu_hidden=zeros(head_rows, 2 * corr_w) if logit_correction_rank is not None else None,
             lc_low=zeros(batch, logit_correction_rank) if logit_correction_rank is not None else None,
             lc_delta=zeros(batch, VOCABULARY) if logit_correction_rank is not None else None,
             step_hidden=zeros(batch, HIDDEN_SIZE),
@@ -279,9 +281,6 @@ class PreparedDFlyLayer:
         ).functional(session=session)
 
         absorb_w, expand_w, batched_cls = split_kv_b_weights(a["kv_b"], SPARSE_HEADS)
-        from hyperflare_recipes.components.linear import BatchedUnquantizedProjection
-
-        self._batched_unquantized = batched_cls is BatchedUnquantizedProjection
         self.query_absorption = batched_cls(
             scratch.q_raw[:, :, :QK_NOPE_HEAD_DIM].transpose(0, 1),
             absorb_w,
@@ -483,16 +482,12 @@ class PreparedDFlyLayer:
         q_rope = self.rotary.apply(q_rope, cos, sin)
         k_rope = self.rotary.apply(k_rope, cos, sin)
 
-        if self._batched_unquantized:
-            q_absorbed = torch.empty((tokens, SPARSE_HEADS, SWA_RECORD_WIDTH), dtype=dtype, device=hidden.device)
-            q_absorbed[:, :, KV_LORA_RANK:].copy_(q_rope)
-            self.query_absorption(
-                q_nope.transpose(0, 1),
-                output=q_absorbed[:, :, :KV_LORA_RANK].transpose(0, 1),
-            )
-        else:
-            q_abs_nope = self.query_absorption(q_nope.transpose(0, 1).contiguous()).transpose(0, 1)
-            q_absorbed = torch.cat((q_abs_nope, q_rope), dim=-1).contiguous()
+        q_absorbed = torch.empty((tokens, SPARSE_HEADS, SWA_RECORD_WIDTH), dtype=dtype, device=hidden.device)
+        q_absorbed[:, :, KV_LORA_RANK:].copy_(q_rope)
+        self.query_absorption(
+            q_nope.transpose(0, 1),
+            output=q_absorbed[:, :, :KV_LORA_RANK].transpose(0, 1),
+        )
 
         # 1. Sparse history attention over the reused target KV cache (no target mutation).
         out_hist, lse_hist = self.history_attention(
@@ -513,8 +508,9 @@ class PreparedDFlyLayer:
         # 3. Exact 3-way LogSumExp combine of target history, causal draft block, and learnable sink.
         attended = combine_three_way_lse(out_hist, lse_hist, out_blk, lse_blk, self.sink, selected_lengths)
 
-        attended_t = attended.transpose(0, 1) if self._batched_unquantized else attended.transpose(0, 1).contiguous()
-        expanded = self.value_expansion(attended_t).transpose(0, 1).reshape(tokens, -1)
+        expanded_buf = torch.empty((tokens, SPARSE_HEADS, V_HEAD_DIM), dtype=dtype, device=hidden.device)
+        self.value_expansion(attended.transpose(0, 1), output=expanded_buf.transpose(0, 1))
+        expanded = expanded_buf.view(tokens, -1)
         if gate is None:
             gate = self.gate_proj(normed)
         gated = (expanded * torch.sigmoid(gate)).contiguous()
@@ -744,15 +740,21 @@ class PreparedDFlyDraft:
                 activation_mode=dense_mode,
             ).functional(session=session)
 
-        self.lc_hidden_norm = self.lc_embed_norm = self.lc_gate_up = self.lc_down = None
+        self.lc_hidden_norm = self.lc_embed_norm = self.lc_gate_up = None
+        self.lc_gate_up_hidden = self.lc_gate_up_embed = self.lc_down = None
         self.lc_out_proj = self.lc_slot_scale = None
         if self.enable_logit_correction:
             # Low-rank logit correction (DFly2.1):
             # logits + out_proj(slot_scale[s] * down(silu(gate(cat)) * up(cat)))
+            use_split_lc = (
+                getattr(draft_w, "lc_gate_up_hidden", None) is not None
+                and getattr(draft_w, "lc_gate_up_embed", None) is not None
+            )
+            lc_hnorm_buf = self.scratch.head_hidden if use_split_lc else self.scratch.step_hidden
             self.lc_hidden_norm = PreparedRMSNorm(
-                self.scratch.step_hidden,
+                lc_hnorm_buf,
                 draft_w.lc_hidden_norm,
-                self.scratch.step_hidden,
+                lc_hnorm_buf,
                 eps=self.eps,
                 session=session,
                 name=f"{name}.lc_hnorm",
@@ -765,15 +767,35 @@ class PreparedDFlyDraft:
                 session=session,
                 name=f"{name}.lc_enorm",
             ).functional()
-            self.lc_gate_up = _prepare_dfly_projection(
-                self.scratch.corr_concat,
-                draft_w.lc_gate_up,
-                self.scratch.corr_gate_up,
-                session=session,
-                name=f"{name}.lc_gate_up",
-                workspace=workspace,
-                activation_mode=dense_mode,
-            ).functional(session=session)
+            if use_split_lc:
+                self.lc_gate_up_hidden = _prepare_dfly_projection(
+                    self.scratch.head_hidden,
+                    draft_w.lc_gate_up_hidden,
+                    self.scratch.lc_gu_hidden,
+                    session=session,
+                    name=f"{name}.lc_gate_up_hidden",
+                    workspace=workspace,
+                    activation_mode=dense_mode,
+                ).functional(session=session)
+                self.lc_gate_up_embed = _prepare_dfly_projection(
+                    self.scratch.step_hidden,
+                    draft_w.lc_gate_up_embed,
+                    self.scratch.corr_gate_up,
+                    session=session,
+                    name=f"{name}.lc_gate_up_embed",
+                    workspace=workspace,
+                    activation_mode=dense_mode,
+                ).functional(session=session)
+            else:
+                self.lc_gate_up = _prepare_dfly_projection(
+                    self.scratch.corr_concat,
+                    draft_w.lc_gate_up,
+                    self.scratch.corr_gate_up,
+                    session=session,
+                    name=f"{name}.lc_gate_up",
+                    workspace=workspace,
+                    activation_mode=dense_mode,
+                ).functional(session=session)
             self.lc_down = _prepare_dfly_projection(
                 self.scratch.corr_inter,
                 draft_w.lc_down,
@@ -816,7 +838,15 @@ class PreparedDFlyDraft:
         targets: list[object] = [self.mtp_eh_proj, self.head]
         for layer in self.layers:
             targets.extend(layer.bf12_targets())
-        for proj in (self.hc_gate_up, self.hc_down, self.lc_gate_up, self.lc_down, self.lc_out_proj):
+        for proj in (
+            self.hc_gate_up,
+            self.hc_down,
+            self.lc_gate_up,
+            self.lc_gate_up_hidden,
+            self.lc_gate_up_embed,
+            self.lc_down,
+            self.lc_out_proj,
+        ):
             if proj is not None:
                 targets.append(proj)
         return tuple(targets)
@@ -897,20 +927,32 @@ class PreparedDFlyDraft:
         )
         return step_hiddens, base_logits
 
+    def prepare_logit_correction_hidden(self, step_hiddens: torch.Tensor) -> torch.Tensor | None:
+        """Precompute the hidden-state half of DFly2.1 ``lc_gate_up`` once for all draft steps."""
+        if getattr(self, "lc_gate_up_hidden", None) is None:
+            return None
+        flat = step_hiddens.reshape(self.num_steps * self.batch, HIDDEN_SIZE)
+        return self.lc_gate_up_hidden(self.lc_hidden_norm(flat)).view(self.num_steps, self.batch, -1)
+
     def correct_step_logits(
         self,
         base_logits: torch.Tensor,
         slot_hidden: torch.Tensor,
         prev_tokens: torch.Tensor,
         step: int,
+        *,
+        gu_hidden: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Apply DFly2.1 low-rank logit correction conditioned on ``prev_tokens`` and ``slot_scale[step]``."""
         prev_embed = self.step_embed(token_ids=prev_tokens.clamp(0, VOCABULARY - 1)).to(slot_hidden.dtype)
-        combined = torch.cat((self.lc_hidden_norm(slot_hidden), self.lc_embed_norm(prev_embed)), dim=-1).contiguous()
-        gu = self.lc_gate_up(combined)
+        if gu_hidden is not None and getattr(self, "lc_gate_up_embed", None) is not None:
+            gu = (gu_hidden + self.lc_gate_up_embed(self.lc_embed_norm(prev_embed))).contiguous()
+        else:
+            combined = torch.cat((self.lc_hidden_norm(slot_hidden), self.lc_embed_norm(prev_embed)), dim=-1).contiguous()
+            gu = self.lc_gate_up(combined)
         corr_act_plan = getattr(self, "corr_act_plan", None)
         if corr_act_plan is not None:
-            inter = torch.empty(self._corr_inter_shape, dtype=combined.dtype, device=combined.device)
+            inter = torch.empty(self._corr_inter_shape, dtype=gu.dtype, device=gu.device)
             torch.ops.b12x.hyperconnection_swiglu(gu, inter, float("inf"), False, corr_act_plan.handle)
         else:
             gate, up = gu.chunk(2, dim=-1)
@@ -1141,12 +1183,17 @@ class PreparedDFlySpeculativeRound:
             slot_offset = int(getattr(self.draft, "slot_offset", 1))
             if use_logit_correction:
                 step_hiddens, base_logits = self.draft.compute_base_logits(block_hidden)
+                lc_gu_hidden = self.draft.prepare_logit_correction_hidden(step_hiddens)
             else:
-                step_hiddens = base_logits = None
+                step_hiddens = base_logits = lc_gu_hidden = None
             for step, sampler in enumerate(proposals):
                 if use_logit_correction:
                     step_logits = self.draft.correct_step_logits(
-                        base_logits[step], step_hiddens[step], prev_tokens, step
+                        base_logits[step],
+                        step_hiddens[step],
+                        prev_tokens,
+                        step,
+                        gu_hidden=None if lc_gu_hidden is None else lc_gu_hidden[step],
                     )
                 else:
                     step_logits = self.draft.step_logits(

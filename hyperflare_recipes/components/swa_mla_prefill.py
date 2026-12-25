@@ -1167,3 +1167,896 @@ class PreparedSwaMlaPrefill:
             self.max_query_tokens,
         )
         return output
+
+
+_VERIFY_BLOCK_N = 32
+_VERIFY_NEW_TILE = 16
+_VERIFY_NUM_WARPS = 4
+_VERIFY_NUM_STAGES = 2
+
+
+def _verify_tile_config(rows: int, heads: int, max_query_tokens: int) -> tuple[int, int, int]:
+    """Choose ``(max_w_pad, block_h, split_k)`` for grouped-(query, head) SWA verify/decode.
+
+    Groups all ``max_query_tokens`` speculative positions of a request with ``block_h`` heads so
+    each CTA shares one KV pass over the 512-token ring and splits K on low-CTA shapes to fill SM120.
+    """
+    if max_query_tokens < 1 or max_query_tokens > _VERIFY_NEW_TILE:
+        raise ValueError(f"SWA MLA verify requires 1 <= max_query_tokens <= {_VERIFY_NEW_TILE}, got {max_query_tokens}")
+    w_pad = triton.next_power_of_2(max_query_tokens)
+    if w_pad == 1:
+        block_h = 16 if rows < 8 else 32
+    else:
+        target_m = 16 if (rows == 1 and w_pad <= 4) else 32
+        block_h = max(2, min(16, target_m // w_pad))
+    while block_h > 1 and (heads % block_h != 0 or w_pad * block_h < 16):
+        block_h //= 2
+    if heads % block_h != 0 or w_pad * block_h < 16:
+        raise ValueError(
+            f"SWA MLA verify cannot tile heads={heads} with max_query_tokens={max_query_tokens}"
+        )
+    base_ctas = (heads // block_h) * rows
+    split_k = 1
+    while split_k < 8 and base_ctas * split_k * 2 <= 128:
+        split_k *= 2
+    return w_pad, block_h, split_k
+
+
+@triton.jit
+def _swa_mla_verify_kernel(
+    Q,
+    WINDOW_BUF,
+    KV_NEW,
+    SINK,
+    OUT,
+    STATE_ROW_PTR,
+    START_PTR,
+    QSL_PTR,
+    LEN_PTR,
+    stride_qt,
+    stride_qh,
+    stride_wr,
+    stride_wt,
+    stride_kt,
+    stride_ot,
+    stride_oh,
+    stride_sr,
+    stride_st,
+    stride_qsl,
+    stride_len,
+    sm_scale,
+    TOTAL_TOKENS: tl.constexpr,
+    ROWS: tl.constexpr,
+    WINDOW: tl.constexpr,
+    MAX_QUERY_TOKENS: tl.constexpr,
+    MAX_W_PAD: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    NEW_TILE: tl.constexpr,
+    D_NOPE: tl.constexpr,
+    D_ROPE: tl.constexpr,
+):
+    """Single-split direct-ring grouped-(query, head) SWA MLA verify/decode with fused FP32 sink."""
+    pid_hg = tl.program_id(0)
+    pid_b = tl.program_id(1)
+
+    M_TILE: tl.constexpr = MAX_W_PAD * BLOCK_H
+    offs_m = tl.arange(0, M_TILE)
+    w_idx = offs_m // BLOCK_H
+    h_idx = pid_hg * BLOCK_H + (offs_m % BLOCK_H)
+    offs_d_nope = tl.arange(0, D_NOPE)
+
+    # Bijectively zero any unowned rows outside [first_token, live_tokens) without a second launch.
+    first_token = tl.load(QSL_PTR).to(tl.int32)
+    live_tokens = tl.load(QSL_PTR + ROWS * stride_qsl).to(tl.int32)
+    slot_t = pid_b * MAX_QUERY_TOKENS + w_idx
+    unowned = (w_idx < MAX_QUERY_TOKENS) & ((slot_t < first_token) | (slot_t >= live_tokens)) & (slot_t < TOTAL_TOKENS)
+    if tl.sum(unowned.to(tl.int32), axis=0) > 0:
+        tl.store(
+            OUT + slot_t.to(tl.int64)[:, None] * stride_ot + h_idx.to(tl.int64)[:, None] * stride_oh + offs_d_nope[None, :],
+            tl.zeros((M_TILE, D_NOPE), dtype=tl.bfloat16),
+            mask=unowned[:, None],
+        )
+
+    state_row = tl.load(STATE_ROW_PTR + pid_b * stride_sr).to(tl.int64)
+    start_pos = tl.load(START_PTR + pid_b * stride_st).to(tl.int64)
+    q_base = tl.load(QSL_PTR + pid_b * stride_qsl).to(tl.int32)
+    raw_len = tl.load(LEN_PTR + pid_b * stride_len).to(tl.int32)
+    raw_clamped = tl.minimum(tl.maximum(raw_len, 0), MAX_QUERY_TOKENS)
+    seq_len = tl.where(state_row > 0, raw_clamped, 0)
+    q_tok = q_base + w_idx
+
+    if seq_len == 0:
+        if raw_clamped > 0:
+            zero_mask = (w_idx < raw_clamped) & (q_tok >= 0) & (q_tok < TOTAL_TOKENS)
+            tl.store(
+                OUT + q_tok.to(tl.int64)[:, None] * stride_ot + h_idx.to(tl.int64)[:, None] * stride_oh + offs_d_nope[None, :],
+                tl.zeros((M_TILE, D_NOPE), dtype=tl.bfloat16),
+                mask=zero_mask[:, None],
+            )
+        return
+
+    min_valid_q = tl.minimum(seq_len, tl.maximum(0, -start_pos).to(tl.int32))
+    q_in_span = (w_idx < seq_len) & (q_tok >= 0) & (q_tok < TOTAL_TOKENS)
+    q_valid = q_in_span & (w_idx >= min_valid_q)
+
+    offs_d_rope = tl.arange(0, D_ROPE)
+    q_ptrs = Q + q_tok.to(tl.int64)[:, None] * stride_qt + h_idx.to(tl.int64)[:, None] * stride_qh
+    q_nope = tl.load(q_ptrs + offs_d_nope[None, :], mask=q_valid[:, None], other=0.0)
+    q_rope = tl.load(q_ptrs + (D_NOPE + offs_d_rope[None, :]), mask=q_valid[:, None], other=0.0)
+
+    hist_len = tl.minimum(tl.maximum(start_pos, 0), WINDOW - 1).to(tl.int32)
+    hist_start_mod = (tl.maximum(0, start_pos - hist_len.to(tl.int64)) % WINDOW).to(tl.int32)
+    q_comb = hist_len + w_idx
+
+    qk_scale = sm_scale * _LOG2E
+    m_i = tl.full((M_TILE,), float("-inf"), dtype=tl.float32)
+    l_i = tl.zeros((M_TILE,), dtype=tl.float32)
+    acc = tl.zeros((M_TILE, D_NOPE), dtype=tl.float32)
+
+    arange_n = tl.arange(0, BLOCK_N)
+    w_row_base = WINDOW_BUF + state_row * stride_wr
+    left_bound_max = hist_len + seq_len - WINDOW
+
+    for k_start in range(0, hist_len, BLOCK_N):
+        offs_n = k_start + arange_n
+        k_mask = offs_n < hist_len
+        ring_i = (hist_start_mod + offs_n) % WINDOW
+        w_ptrs = w_row_base + ring_i.to(tl.int64)[:, None] * stride_wt
+        k_nope = tl.load(w_ptrs + offs_d_nope[None, :], mask=k_mask[:, None], other=0.0)
+        k_rope = tl.load(w_ptrs + (D_NOPE + offs_d_rope[None, :]), mask=k_mask[:, None], other=0.0)
+        qk = tl.dot(q_nope, tl.trans(k_nope))
+        qk = tl.dot(q_rope, tl.trans(k_rope), qk) * qk_scale
+        if (k_start < left_bound_max) | (k_start + BLOCK_N > hist_len):
+            valid = (offs_n[None, :] > (q_comb[:, None] - WINDOW)) & k_mask[None, :] & q_valid[:, None]
+            qk = tl.where(valid, qk, float("-inf"))
+            m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
+            safe_m = tl.where(m_ij == float("-inf"), 0.0, m_ij)
+            p = tl.where(valid, tl.math.exp2(qk - safe_m[:, None]), 0.0)
+            alpha = tl.where(m_i == float("-inf"), 0.0, tl.math.exp2(m_i - safe_m))
+        else:
+            m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
+            p = tl.math.exp2(qk - m_ij[:, None])
+            alpha = tl.where(m_i == float("-inf"), 0.0, tl.math.exp2(m_i - m_ij))
+        l_i = l_i * alpha + tl.sum(p, axis=1)
+        acc = acc * alpha[:, None]
+        acc = tl.dot(p.to(tl.bfloat16), k_nope, acc)
+        m_i = m_ij
+
+    offs_new = tl.arange(0, NEW_TILE)
+    new_tok = q_base + offs_new
+    new_mask = (offs_new >= min_valid_q) & (offs_new < seq_len) & (new_tok >= 0) & (new_tok < TOTAL_TOKENS)
+    kv_ptrs = KV_NEW + new_tok.to(tl.int64)[:, None] * stride_kt
+    k_nope_new = tl.load(kv_ptrs + offs_d_nope[None, :], mask=new_mask[:, None], other=0.0)
+    k_rope_new = tl.load(kv_ptrs + (D_NOPE + offs_d_rope[None, :]), mask=new_mask[:, None], other=0.0)
+    qk_new = tl.dot(q_nope, tl.trans(k_nope_new))
+    qk_new = tl.dot(q_rope, tl.trans(k_rope_new), qk_new) * qk_scale
+    valid_new = (
+        (offs_new[None, :] <= w_idx[:, None])
+        & (offs_new[None, :] > (w_idx[:, None] - WINDOW))
+        & new_mask[None, :]
+        & q_valid[:, None]
+    )
+    qk_new = tl.where(valid_new, qk_new, float("-inf"))
+    m_ij = tl.maximum(m_i, tl.max(qk_new, axis=1))
+    safe_m = tl.where(m_ij == float("-inf"), 0.0, m_ij)
+    p_new = tl.where(valid_new, tl.math.exp2(qk_new - safe_m[:, None]), 0.0)
+    alpha = tl.where(m_i == float("-inf"), 0.0, tl.math.exp2(m_i - safe_m))
+    l_i = l_i * alpha + tl.sum(p_new, axis=1)
+    acc = acc * alpha[:, None]
+    acc = tl.dot(p_new.to(tl.bfloat16), k_nope_new, acc)
+    m_i = m_ij
+
+    safe_l = tl.where(l_i > 0.0, l_i, 1.0)
+    att_bf16 = (acc / safe_l[:, None]).to(tl.bfloat16)
+    lse_nat = tl.where(l_i > 0.0, m_i * _LN2 + tl.math.log(safe_l), float("-inf"))
+    sink_val = tl.load(SINK + h_idx).to(tl.float32)
+    sink_scale = tl.sigmoid(lse_nat - sink_val)
+    out = tl.where(
+        q_valid[:, None],
+        (att_bf16.to(tl.float32) * sink_scale[:, None]).to(tl.bfloat16),
+        0.0,
+    )
+    out_ptrs = OUT + q_tok.to(tl.int64)[:, None] * stride_ot + h_idx.to(tl.int64)[:, None] * stride_oh
+    tl.store(out_ptrs + offs_d_nope[None, :], out, mask=q_in_span[:, None])
+
+
+@triton.jit
+def _swa_mla_verify_splitk_kernel(
+    Q,
+    WINDOW_BUF,
+    KV_NEW,
+    PART_OUT,
+    PART_LSE,
+    STATE_ROW_PTR,
+    START_PTR,
+    QSL_PTR,
+    LEN_PTR,
+    stride_qt,
+    stride_qh,
+    stride_wr,
+    stride_wt,
+    stride_kt,
+    stride_ps,
+    stride_pt,
+    stride_ph,
+    stride_ls,
+    stride_lt,
+    stride_sr,
+    stride_st,
+    stride_qsl,
+    stride_len,
+    sm_scale,
+    TOTAL_TOKENS: tl.constexpr,
+    WINDOW: tl.constexpr,
+    MAX_QUERY_TOKENS: tl.constexpr,
+    MAX_W_PAD: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    NEW_TILE: tl.constexpr,
+    D_NOPE: tl.constexpr,
+    D_ROPE: tl.constexpr,
+):
+    """Split-K direct-ring grouped-(query, head) SWA MLA verify/decode partial pass."""
+    pid_hg = tl.program_id(0)
+    pid_b = tl.program_id(1)
+    pid_s = tl.program_id(2)
+
+    state_row = tl.load(STATE_ROW_PTR + pid_b * stride_sr).to(tl.int64)
+    start_pos = tl.load(START_PTR + pid_b * stride_st).to(tl.int64)
+    q_base = tl.load(QSL_PTR + pid_b * stride_qsl).to(tl.int32)
+    raw_len = tl.load(LEN_PTR + pid_b * stride_len).to(tl.int32)
+    raw_clamped = tl.minimum(tl.maximum(raw_len, 0), MAX_QUERY_TOKENS)
+    seq_len = tl.where(state_row > 0, raw_clamped, 0)
+
+    M_TILE: tl.constexpr = MAX_W_PAD * BLOCK_H
+    offs_m = tl.arange(0, M_TILE)
+    w_idx = offs_m // BLOCK_H
+    h_idx = pid_hg * BLOCK_H + (offs_m % BLOCK_H)
+    q_tok = q_base + w_idx
+
+    if seq_len == 0:
+        if raw_clamped > 0:
+            zero_mask = (w_idx < raw_clamped) & (q_tok >= 0) & (q_tok < TOTAL_TOKENS)
+            l_base = PART_LSE + pid_s.to(tl.int64) * stride_ls
+            tl.store(
+                l_base + q_tok.to(tl.int64) * stride_lt + h_idx.to(tl.int64),
+                tl.full((M_TILE,), float("-inf"), dtype=tl.float32),
+                mask=zero_mask,
+            )
+        return
+
+    min_valid_q = tl.minimum(seq_len, tl.maximum(0, -start_pos).to(tl.int32))
+    q_in_span = (w_idx < seq_len) & (q_tok >= 0) & (q_tok < TOTAL_TOKENS)
+    q_valid = q_in_span & (w_idx >= min_valid_q)
+
+    offs_d_nope = tl.arange(0, D_NOPE)
+    offs_d_rope = tl.arange(0, D_ROPE)
+    q_ptrs = Q + q_tok.to(tl.int64)[:, None] * stride_qt + h_idx.to(tl.int64)[:, None] * stride_qh
+    q_nope = tl.load(q_ptrs + offs_d_nope[None, :], mask=q_valid[:, None], other=0.0)
+    q_rope = tl.load(q_ptrs + (D_NOPE + offs_d_rope[None, :]), mask=q_valid[:, None], other=0.0)
+
+    hist_len = tl.minimum(tl.maximum(start_pos, 0), WINDOW - 1).to(tl.int32)
+    hist_start_mod = (tl.maximum(0, start_pos - hist_len.to(tl.int64)) % WINDOW).to(tl.int32)
+    q_comb = hist_len + w_idx
+
+    total_tiles = tl.cdiv(hist_len, BLOCK_N)
+    tiles_per_split = tl.cdiv(total_tiles, SPLIT_K)
+    k_lo = pid_s * tiles_per_split * BLOCK_N
+    k_hi = tl.minimum(hist_len, (pid_s + 1) * tiles_per_split * BLOCK_N)
+
+    qk_scale = sm_scale * _LOG2E
+    m_i = tl.full((M_TILE,), float("-inf"), dtype=tl.float32)
+    l_i = tl.zeros((M_TILE,), dtype=tl.float32)
+    acc = tl.zeros((M_TILE, D_NOPE), dtype=tl.float32)
+
+    arange_n = tl.arange(0, BLOCK_N)
+    w_row_base = WINDOW_BUF + state_row * stride_wr
+    left_bound_max = hist_len + seq_len - WINDOW
+
+    for k_start in range(k_lo, k_hi, BLOCK_N):
+        offs_n = k_start + arange_n
+        k_mask = offs_n < k_hi
+        ring_i = (hist_start_mod + offs_n) % WINDOW
+        w_ptrs = w_row_base + ring_i.to(tl.int64)[:, None] * stride_wt
+        k_nope = tl.load(w_ptrs + offs_d_nope[None, :], mask=k_mask[:, None], other=0.0)
+        k_rope = tl.load(w_ptrs + (D_NOPE + offs_d_rope[None, :]), mask=k_mask[:, None], other=0.0)
+        qk = tl.dot(q_nope, tl.trans(k_nope))
+        qk = tl.dot(q_rope, tl.trans(k_rope), qk) * qk_scale
+        if (k_start < left_bound_max) | (k_start + BLOCK_N > k_hi):
+            valid = (offs_n[None, :] > (q_comb[:, None] - WINDOW)) & k_mask[None, :] & q_valid[:, None]
+            qk = tl.where(valid, qk, float("-inf"))
+            m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
+            safe_m = tl.where(m_ij == float("-inf"), 0.0, m_ij)
+            p = tl.where(valid, tl.math.exp2(qk - safe_m[:, None]), 0.0)
+            alpha = tl.where(m_i == float("-inf"), 0.0, tl.math.exp2(m_i - safe_m))
+        else:
+            m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
+            p = tl.math.exp2(qk - m_ij[:, None])
+            alpha = tl.where(m_i == float("-inf"), 0.0, tl.math.exp2(m_i - m_ij))
+        l_i = l_i * alpha + tl.sum(p, axis=1)
+        acc = acc * alpha[:, None]
+        acc = tl.dot(p.to(tl.bfloat16), k_nope, acc)
+        m_i = m_ij
+
+    if pid_s == SPLIT_K - 1:
+        offs_new = tl.arange(0, NEW_TILE)
+        new_tok = q_base + offs_new
+        new_mask = (offs_new >= min_valid_q) & (offs_new < seq_len) & (new_tok >= 0) & (new_tok < TOTAL_TOKENS)
+        kv_ptrs = KV_NEW + new_tok.to(tl.int64)[:, None] * stride_kt
+        k_nope_new = tl.load(kv_ptrs + offs_d_nope[None, :], mask=new_mask[:, None], other=0.0)
+        k_rope_new = tl.load(kv_ptrs + (D_NOPE + offs_d_rope[None, :]), mask=new_mask[:, None], other=0.0)
+        qk_new = tl.dot(q_nope, tl.trans(k_nope_new))
+        qk_new = tl.dot(q_rope, tl.trans(k_rope_new), qk_new) * qk_scale
+        valid_new = (
+            (offs_new[None, :] <= w_idx[:, None])
+            & (offs_new[None, :] > (w_idx[:, None] - WINDOW))
+            & new_mask[None, :]
+            & q_valid[:, None]
+        )
+        qk_new = tl.where(valid_new, qk_new, float("-inf"))
+        m_ij = tl.maximum(m_i, tl.max(qk_new, axis=1))
+        safe_m = tl.where(m_ij == float("-inf"), 0.0, m_ij)
+        p_new = tl.where(valid_new, tl.math.exp2(qk_new - safe_m[:, None]), 0.0)
+        alpha = tl.where(m_i == float("-inf"), 0.0, tl.math.exp2(m_i - safe_m))
+        l_i = l_i * alpha + tl.sum(p_new, axis=1)
+        acc = acc * alpha[:, None]
+        acc = tl.dot(p_new.to(tl.bfloat16), k_nope_new, acc)
+        m_i = m_ij
+
+    has_val = q_valid & (l_i > 0.0)
+    safe_l = tl.where(has_val, l_i, 1.0)
+    norm_out = tl.where(has_val[:, None], acc / safe_l[:, None], 0.0)
+    lse_nat = tl.where(has_val, m_i * _LN2 + tl.math.log(safe_l), float("-inf"))
+
+    p_base = PART_OUT + pid_s.to(tl.int64) * stride_ps
+    tl.store(
+        p_base + q_tok.to(tl.int64)[:, None] * stride_pt + h_idx.to(tl.int64)[:, None] * stride_ph + offs_d_nope[None, :],
+        norm_out,
+        mask=q_in_span[:, None],
+    )
+    l_base = PART_LSE + pid_s.to(tl.int64) * stride_ls
+    tl.store(
+        l_base + q_tok.to(tl.int64) * stride_lt + h_idx.to(tl.int64),
+        lse_nat,
+        mask=q_in_span,
+    )
+
+
+@triton.jit
+def _swa_mla_verify_reduce_kernel(
+    PART_OUT,
+    PART_LSE,
+    SINK,
+    OUT,
+    QSL_PTR,
+    stride_ps,
+    stride_pt,
+    stride_ph,
+    stride_ls,
+    stride_lt,
+    stride_ot,
+    stride_oh,
+    stride_qsl,
+    ROWS: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+    D_NOPE: tl.constexpr,
+):
+    """Merge split-K SWA MLA verify partials with exact FP32 learnable attention sink."""
+    pid_t = tl.program_id(0).to(tl.int64)
+    pid_h = tl.program_id(1).to(tl.int64)
+    first_token = tl.load(QSL_PTR).to(tl.int64)
+    live_tokens = tl.load(QSL_PTR + ROWS * stride_qsl).to(tl.int64)
+    offs_d = tl.arange(0, D_NOPE)
+    if (pid_t < first_token) | (pid_t >= live_tokens):
+        tl.store(OUT + pid_t * stride_ot + pid_h * stride_oh + offs_d, tl.zeros((D_NOPE,), dtype=tl.bfloat16))
+        return
+
+    offs_s = tl.arange(0, SPLIT_K)
+    lse_s = tl.load(PART_LSE + offs_s.to(tl.int64) * stride_ls + pid_t * stride_lt + pid_h)
+    sink_val = tl.load(SINK + pid_h).to(tl.float32)
+    max_lse = tl.maximum(tl.max(lse_s, axis=0), sink_val)
+    w_s = tl.where(lse_s > float("-inf"), tl.math.exp(lse_s - max_lse), 0.0)
+    w_sink = tl.math.exp(sink_val - max_lse)
+    denom = tl.sum(w_s, axis=0) + w_sink
+
+    acc = tl.zeros((D_NOPE,), dtype=tl.float32)
+    for s in tl.static_range(SPLIT_K):
+        ls = tl.load(PART_LSE + s * stride_ls + pid_t * stride_lt + pid_h)
+        is_valid = ls > float("-inf")
+        ws = tl.where(is_valid, tl.math.exp(ls - max_lse), 0.0)
+        po = tl.load(
+            PART_OUT + s * stride_ps + pid_t * stride_pt + pid_h * stride_ph + offs_d,
+            mask=is_valid,
+            other=0.0,
+        ).to(tl.float32)
+        acc += ws * po
+    out = (acc / denom).to(tl.bfloat16)
+    tl.store(OUT + pid_t * stride_ot + pid_h * stride_oh + offs_d, out)
+
+
+@torch.library.custom_op("flare::swa_mla_verify", mutates_args=("out",))
+def swa_mla_verify_out(
+    query: torch.Tensor,
+    window: torch.Tensor,
+    kv_record: torch.Tensor,
+    sink: torch.Tensor,
+    out: torch.Tensor,
+    state_rows: torch.Tensor,
+    starts: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    lengths: torch.Tensor,
+    scale: float,
+    window_size: int,
+    max_query_tokens: int,
+) -> None:
+    tokens, heads, head_dim = query.shape
+    d_nope = out.shape[2]
+    d_rope = head_dim - d_nope
+    rows = starts.shape[0]
+    w_pad, block_h, _ = _verify_tile_config(rows, heads, max_query_tokens)
+    _swa_mla_verify_kernel[(heads // block_h, rows)](
+        query,
+        window,
+        kv_record,
+        sink,
+        out,
+        state_rows,
+        starts,
+        query_start_loc,
+        lengths,
+        query.stride(0),
+        query.stride(1),
+        window.stride(0),
+        window.stride(1),
+        kv_record.stride(0),
+        out.stride(0),
+        out.stride(1),
+        state_rows.stride(0),
+        starts.stride(0),
+        query_start_loc.stride(0),
+        lengths.stride(0),
+        float(scale),
+        TOTAL_TOKENS=tokens,
+        ROWS=rows,
+        WINDOW=window_size,
+        MAX_QUERY_TOKENS=max_query_tokens,
+        MAX_W_PAD=w_pad,
+        BLOCK_H=block_h,
+        BLOCK_N=_VERIFY_BLOCK_N,
+        NEW_TILE=_VERIFY_NEW_TILE,
+        D_NOPE=d_nope,
+        D_ROPE=d_rope,
+        num_warps=_VERIFY_NUM_WARPS,
+        num_stages=_VERIFY_NUM_STAGES,
+    )
+
+
+@swa_mla_verify_out.register_fake
+def _fake_swa_mla_verify_out(
+    query,
+    window,
+    kv_record,
+    sink,
+    out,
+    state_rows,
+    starts,
+    query_start_loc,
+    lengths,
+    scale,
+    window_size,
+    max_query_tokens,
+):
+    pass
+
+
+@torch.library.custom_op("flare::swa_mla_verify_splitk", mutates_args=("part_out", "part_lse", "out"))
+def swa_mla_verify_splitk_out(
+    query: torch.Tensor,
+    window: torch.Tensor,
+    kv_record: torch.Tensor,
+    sink: torch.Tensor,
+    part_out: torch.Tensor,
+    part_lse: torch.Tensor,
+    out: torch.Tensor,
+    state_rows: torch.Tensor,
+    starts: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    lengths: torch.Tensor,
+    scale: float,
+    window_size: int,
+    max_query_tokens: int,
+) -> None:
+    tokens, heads, head_dim = query.shape
+    d_nope = out.shape[2]
+    d_rope = head_dim - d_nope
+    rows = starts.shape[0]
+    w_pad, block_h, split_k = _verify_tile_config(rows, heads, max_query_tokens)
+    _swa_mla_verify_splitk_kernel[(heads // block_h, rows, split_k)](
+        query,
+        window,
+        kv_record,
+        part_out,
+        part_lse,
+        state_rows,
+        starts,
+        query_start_loc,
+        lengths,
+        query.stride(0),
+        query.stride(1),
+        window.stride(0),
+        window.stride(1),
+        kv_record.stride(0),
+        part_out.stride(0),
+        part_out.stride(1),
+        part_out.stride(2),
+        part_lse.stride(0),
+        part_lse.stride(1),
+        state_rows.stride(0),
+        starts.stride(0),
+        query_start_loc.stride(0),
+        lengths.stride(0),
+        float(scale),
+        TOTAL_TOKENS=tokens,
+        WINDOW=window_size,
+        MAX_QUERY_TOKENS=max_query_tokens,
+        MAX_W_PAD=w_pad,
+        SPLIT_K=split_k,
+        BLOCK_H=block_h,
+        BLOCK_N=_VERIFY_BLOCK_N,
+        NEW_TILE=_VERIFY_NEW_TILE,
+        D_NOPE=d_nope,
+        D_ROPE=d_rope,
+        num_warps=_VERIFY_NUM_WARPS,
+        num_stages=_VERIFY_NUM_STAGES,
+    )
+    _swa_mla_verify_reduce_kernel[(tokens, heads)](
+        part_out,
+        part_lse,
+        sink,
+        out,
+        query_start_loc,
+        part_out.stride(0),
+        part_out.stride(1),
+        part_out.stride(2),
+        part_lse.stride(0),
+        part_lse.stride(1),
+        out.stride(0),
+        out.stride(1),
+        query_start_loc.stride(0),
+        ROWS=rows,
+        SPLIT_K=split_k,
+        D_NOPE=d_nope,
+        num_warps=_VERIFY_NUM_WARPS,
+    )
+
+
+@swa_mla_verify_splitk_out.register_fake
+def _fake_swa_mla_verify_splitk_out(
+    query,
+    window,
+    kv_record,
+    sink,
+    part_out,
+    part_lse,
+    out,
+    state_rows,
+    starts,
+    query_start_loc,
+    lengths,
+    scale,
+    window_size,
+    max_query_tokens,
+):
+    pass
+
+
+class PreparedSwaMlaVerify:
+    """Direct-ring grouped-(query, head) BF16 sliding-window MLA decode/verify with fused FP32 sink.
+
+    Shares one circular-ring KV read across all speculative verify positions and a head group
+    per CTA, avoiding per-query KV re-reads, intermediate ring staging, and separate sink passes.
+    """
+
+    def __init__(
+        self,
+        query: torch.Tensor,
+        window: torch.Tensor,
+        kv_record: torch.Tensor,
+        sink: torch.Tensor,
+        output: torch.Tensor,
+        metadata,
+        *,
+        scale: float,
+        window_size: int = 512,
+        max_query_tokens: int | None = None,
+        session=None,
+        name: str = "swa_mla_verify",
+    ):
+        del session, name
+        resolved_max_q = int(metadata.max_query_tokens if max_query_tokens is None else max_query_tokens)
+        _validate_swa_operands(
+            query,
+            window,
+            kv_record,
+            sink,
+            output,
+            metadata.state_rows,
+            metadata.starts,
+            metadata.query_start_loc,
+            metadata.lengths,
+            window_size=window_size,
+            max_query_tokens=resolved_max_q,
+        )
+        tokens, heads, head_dim = query.shape
+        d_nope = output.shape[2]
+        d_rope = head_dim - d_nope
+        rows = metadata.starts.numel()
+        if tokens != rows * resolved_max_q:
+            raise ValueError(
+                f"SWA MLA verify requires tokens == rows * max_query_tokens ({rows} * {resolved_max_q}), got {tokens}"
+            )
+        w_pad, block_h, split_k = _verify_tile_config(rows, heads, resolved_max_q)
+
+        self.query = query
+        self.window = window
+        self.kv_record = kv_record
+        self.sink = sink
+        self.output = output
+        self.metadata = metadata
+        self.scale = float(scale)
+        self.window_size = int(window_size)
+        self.max_query_tokens = resolved_max_q
+        self.split_k = split_k
+        self.heads = heads
+        self.d_nope = d_nope
+        self.tokens = tokens
+
+        if not isinstance(query, torch._subclasses.FakeTensor):
+            if split_k == 1:
+                compiled_main = warmup_triton(
+                    _swa_mla_verify_kernel,
+                    (
+                        query,
+                        window,
+                        kv_record,
+                        sink,
+                        output,
+                        metadata.state_rows,
+                        metadata.starts,
+                        metadata.query_start_loc,
+                        metadata.lengths,
+                        query.stride(0),
+                        query.stride(1),
+                        window.stride(0),
+                        window.stride(1),
+                        kv_record.stride(0),
+                        output.stride(0),
+                        output.stride(1),
+                        metadata.state_rows.stride(0),
+                        metadata.starts.stride(0),
+                        metadata.query_start_loc.stride(0),
+                        metadata.lengths.stride(0),
+                        self.scale,
+                        tokens,
+                        rows,
+                        self.window_size,
+                        resolved_max_q,
+                        w_pad,
+                        block_h,
+                        _VERIFY_BLOCK_N,
+                        _VERIFY_NEW_TILE,
+                        d_nope,
+                        d_rope,
+                    ),
+                    (heads // block_h, rows),
+                    num_warps=_VERIFY_NUM_WARPS,
+                    num_stages=_VERIFY_NUM_STAGES,
+                )
+                compiled_main._init_handles()
+            else:
+                part_out = torch.empty((split_k, tokens, heads, d_nope), dtype=torch.float32, device=query.device)
+                part_lse = torch.empty((split_k, tokens, heads), dtype=torch.float32, device=query.device)
+                compiled_split = warmup_triton(
+                    _swa_mla_verify_splitk_kernel,
+                    (
+                        query,
+                        window,
+                        kv_record,
+                        part_out,
+                        part_lse,
+                        metadata.state_rows,
+                        metadata.starts,
+                        metadata.query_start_loc,
+                        metadata.lengths,
+                        query.stride(0),
+                        query.stride(1),
+                        window.stride(0),
+                        window.stride(1),
+                        kv_record.stride(0),
+                        part_out.stride(0),
+                        part_out.stride(1),
+                        part_out.stride(2),
+                        part_lse.stride(0),
+                        part_lse.stride(1),
+                        metadata.state_rows.stride(0),
+                        metadata.starts.stride(0),
+                        metadata.query_start_loc.stride(0),
+                        metadata.lengths.stride(0),
+                        self.scale,
+                        tokens,
+                        self.window_size,
+                        resolved_max_q,
+                        w_pad,
+                        split_k,
+                        block_h,
+                        _VERIFY_BLOCK_N,
+                        _VERIFY_NEW_TILE,
+                        d_nope,
+                        d_rope,
+                    ),
+                    (heads // block_h, rows, split_k),
+                    num_warps=_VERIFY_NUM_WARPS,
+                    num_stages=_VERIFY_NUM_STAGES,
+                )
+                compiled_split._init_handles()
+                compiled_reduce = warmup_triton(
+                    _swa_mla_verify_reduce_kernel,
+                    (
+                        part_out,
+                        part_lse,
+                        sink,
+                        output,
+                        metadata.query_start_loc,
+                        part_out.stride(0),
+                        part_out.stride(1),
+                        part_out.stride(2),
+                        part_lse.stride(0),
+                        part_lse.stride(1),
+                        output.stride(0),
+                        output.stride(1),
+                        metadata.query_start_loc.stride(0),
+                        rows,
+                        split_k,
+                        d_nope,
+                    ),
+                    (tokens, heads),
+                    num_warps=_VERIFY_NUM_WARPS,
+                )
+                compiled_reduce._init_handles()
+                del part_out, part_lse
+
+            if hasattr(metadata, "positions"):
+                compiled_commit = warmup_triton(
+                    _commit_swa_ring_kernel,
+                    (
+                        kv_record,
+                        window,
+                        metadata.state_rows,
+                        metadata.starts,
+                        metadata.query_start_loc,
+                        metadata.positions,
+                        metadata.lengths,
+                        kv_record.stride(0),
+                        window.stride(0),
+                        window.stride(1),
+                        metadata.state_rows.stride(0),
+                        metadata.starts.stride(0),
+                        metadata.query_start_loc.stride(0),
+                        metadata.positions.stride(0),
+                        metadata.lengths.stride(0),
+                        tokens,
+                        self.window_size,
+                        head_dim,
+                        triton.next_power_of_2(head_dim),
+                    ),
+                    (min(tokens, self.window_size), rows),
+                    num_warps=4,
+                )
+                compiled_commit._init_handles()
+
+        self.output_layout = None
+
+    def functional(self, *, session=None):
+        """Release declaration operands and allocate attention outputs locally per forward."""
+        del session
+        if self.output_layout is None:
+            self.output_layout = (
+                tuple(self.output.shape),
+                tuple(self.output.stride()),
+                self.output.dtype,
+            )
+            self.query_shape = tuple(self.query.shape)
+            self.kv_shape = tuple(self.kv_record.shape)
+            self.rows = self.metadata.starts.numel()
+            self.query = self.kv_record = self.output = self.metadata = None
+        return self
+
+    def _dispatch(
+        self,
+        query: torch.Tensor,
+        window: torch.Tensor,
+        kv_record: torch.Tensor,
+        output: torch.Tensor,
+        metadata,
+    ) -> None:
+        if self.split_k == 1:
+            swa_mla_verify_out(
+                query,
+                window,
+                kv_record,
+                self.sink,
+                output,
+                metadata.state_rows,
+                metadata.starts,
+                metadata.query_start_loc,
+                metadata.lengths,
+                self.scale,
+                self.window_size,
+                self.max_query_tokens,
+            )
+            return
+        part_out = torch.empty(
+            (self.split_k, self.tokens, self.heads, self.d_nope),
+            dtype=torch.float32,
+            device=query.device,
+        )
+        part_lse = torch.empty(
+            (self.split_k, self.tokens, self.heads),
+            dtype=torch.float32,
+            device=query.device,
+        )
+        swa_mla_verify_splitk_out(
+            query,
+            window,
+            kv_record,
+            self.sink,
+            part_out,
+            part_lse,
+            output,
+            metadata.state_rows,
+            metadata.starts,
+            metadata.query_start_loc,
+            metadata.lengths,
+            self.scale,
+            self.window_size,
+            self.max_query_tokens,
+        )
+
+    def __call__(
+        self,
+        query: torch.Tensor | None = None,
+        kv_record: torch.Tensor | None = None,
+        metadata=None,
+        *,
+        window: torch.Tensor | None = None,
+        output: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if self.output_layout is None:
+            m = self.metadata if metadata is None else metadata
+            out = self.output if output is None else output
+            self._dispatch(
+                self.query if query is None else query,
+                self.window if window is None else window,
+                self.kv_record if kv_record is None else kv_record,
+                out,
+                m,
+            )
+            return out
+
+        if query is None or kv_record is None or metadata is None:
+            raise ValueError("functional SWA MLA verify requires query, kv_record, and metadata operands")
+        if tuple(query.shape) != self.query_shape or tuple(kv_record.shape) != self.kv_shape:
+            raise ValueError("functional SWA MLA verify operands differ from prepared geometry")
+        if output is None:
+            shape, stride, dtype = self.output_layout
+            output = torch.empty_strided(shape, stride, dtype=dtype, device=query.device)
+        self._dispatch(
+            query,
+            self.window if window is None else window,
+            kv_record,
+            output,
+            metadata,
+        )
+        return output
