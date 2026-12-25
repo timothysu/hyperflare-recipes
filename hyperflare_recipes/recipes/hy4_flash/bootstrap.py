@@ -75,10 +75,36 @@ ASSETS = Path(__file__).with_name("assets")
 _COMPILED_KINDS = ("prefill", "terminal_prefill", "scored_prefill", "decode", "resume", "speculative", "vision")
 
 
+_DEFAULT_REASONING_EFFORT_BLOCK = (
+    "{%- if not reasoning_effort is defined %}\n"
+    "    {%- set reasoning_effort = 'high' %}\n"
+)
+_ENABLE_THINKING_REASONING_EFFORT_BLOCK = (
+    "{%- if not reasoning_effort is defined %}\n"
+    "    {%- if enable_thinking is defined and enable_thinking is false %}\n"
+    "        {%- set reasoning_effort = 'no_think' %}\n"
+    "    {%- else %}\n"
+    "        {%- set reasoning_effort = 'high' %}\n"
+    "    {%- endif %}\n"
+)
+
+
+def patch_chat_template_enable_thinking(text: str) -> str:
+    """Honor Flare's ``enable_thinking=false`` signal (from ``reasoning_effort='none'`` and disabled thinking)."""
+    if text.count(_DEFAULT_REASONING_EFFORT_BLOCK) != 1:
+        raise ValueError("Hy4-flash chat template must contain one default reasoning_effort block")
+    return text.replace(_DEFAULT_REASONING_EFFORT_BLOCK, _ENABLE_THINKING_REASONING_EFFORT_BLOCK, 1)
+
+
 def chat_template_asset(snapshot: Path) -> dict:
-    """Annotate the bundled Hy4-flash chat template with exact message-boundary marks."""
+    """Annotate the bundled Hy4-flash chat template with message-boundary marks and enable_thinking=false handling."""
     source = (Path(snapshot) / "chat_template.jinja").read_bytes()
-    return annotated_template_asset(source, ASSETS / "chat_template.patch.json")
+    annotated = annotated_template_asset(source, ASSETS / "chat_template.patch.json")
+    patched = patch_chat_template_enable_thinking(annotated["text"])
+    return {
+        "text": patched,
+        "sha256": hashlib.sha256(patched.encode("utf-8")).hexdigest(),
+    }
 
 
 class _NoOpDraftContext:

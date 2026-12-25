@@ -424,7 +424,7 @@ def test_hy4_snapshot_config_template_and_frontend_metadata():
     assert cfg.vision is not None and cfg.vision.num_hidden_layers == 27
 
     tpl = chat_template_asset(snapshot)
-    assert tpl["sha256"] == "7d9d42c9771eaf9ea4cd94db73863d85052765e31cb37611ee0f3fd61c4e27ef"
+    assert tpl["sha256"] == "40cb0bb60e9bfc4ef3c2fd6fe5495e643fe4c1773093f045af1fb136de6b4c89"
 
     fe = prepare_frontend(
         snapshot,
@@ -1391,3 +1391,25 @@ def test_prefill_optimization_cli_flags_and_weight_budget(tmp_path):
                 expert_prefill=replace(base.expert_prefill, expert_prefill_terms=3),
             )
         )
+
+
+def test_hy4_chat_template_enable_thinking_false_maps_to_no_think():
+    from jinja2 import Environment
+    from hyperflare_recipes.recipes.hy4_flash.bootstrap import patch_chat_template_enable_thinking
+
+    minimal_upstream = (
+        "{%- if not reasoning_effort is defined %}\n"
+        "    {%- set reasoning_effort = 'high' %}\n"
+        "{%- elif reasoning_effort not in ['no_think', 'high'] %}\n"
+        "    {{- raise_exception('bad effort') }}\n"
+        "{%- endif %}\n"
+        "effort={{ reasoning_effort }}"
+    )
+    patched = patch_chat_template_enable_thinking(minimal_upstream)
+    tmpl = Environment().from_string(patched)
+
+    assert tmpl.render().strip() == "effort=high"
+    assert tmpl.render(enable_thinking=True).strip() == "effort=high"
+    assert tmpl.render(enable_thinking=False).strip() == "effort=no_think"
+    assert tmpl.render(reasoning_effort="high", enable_thinking=False).strip() == "effort=high"
+    assert tmpl.render(reasoning_effort="no_think").strip() == "effort=no_think"
