@@ -64,7 +64,7 @@ from .config import ModelConfig, VOCABULARY
 from .contract import FEATURES, PATCH_CAPACITIES, prepare as prepare_contract
 from .decoder import PreparedDecoder, Scratch
 from .dfly import PreparedDFlySpeculativeRound
-from .engram import Tables
+from .engram import Tables, resolve_engram_table_sources
 from .pool import ContinuationPool, PAGE_TOKENS, continuation_layout, page_bytes
 from .recipe import Hy4FlashParameters, RECIPE
 from .vision import PreparedVision, VisionInputs, VisionScratch
@@ -327,65 +327,92 @@ def prepare_rank(
             preprocessor=metadata_path / "processor_config.json",
         )
 
-    with transient_storage_context(core_storage):
-        weights = ModelWeights.load(
-            manifest,
-            device,
-            shard=shard,
-            progress=progress,
-            dfly=config.dfly,
-            vision=not config.language_model_only,
-            expert_scale_compression=config.expert_scale_compression,
-            lm_head_quantization=config.lm_head_quantization,
-            swa_kv_quantization=config.swa_kv_quantization,
-            expert_prefill_terms=config.expert_prefill_terms,
-            draft_head_quantization=config.draft_head_quantization,
-            draft_body_quantization=config.draft_body_quantization,
-            online_mxfp8=config.online_mxfp8,
-            online_mxfp8_scope=config.online_mxfp8_scope,
-        )
-        from ignition.preparation.host_memory import release_page_cache
-
-        release_page_cache(manifest.shard_paths)
+    # Resolve (and stream-quantize, if BF16) host Engram tables before loading GPU weights so
+    # unified-memory GPUs (such as 128 GiB GB10) retain full free RAM during table streaming.
+    token_map_info = Tables.load_token_map(manifest, model_config)
+    preloaded_engram = None
+    try:
+        with phase(progress, "Prepare Engram tables") as stage:
+            preloaded_engram = resolve_engram_table_sources(
+                manifest,
+                model_config,
+                compressed_vocab=token_map_info[2],
+                seed=int(model_config.text["engram_seed"]),
+                device=device,
+                engram_quantization=config.engram_quantization,
+                staging_dir=config.kernel_cache,
+                stage=stage,
+            )
+            engram_gib = sum(src.nbytes for pair in preloaded_engram[1].values() for src in pair) / (1 << 30)
+            enc_label = "/".join(sorted({spec.encoding for spec in preloaded_engram[0]}))
+            stage.update(f"{engram_gib:.2f} GiB across {len(preloaded_engram[0])} {enc_label} tables")
         release_unused()
         torch.cuda.empty_cache()
+        with transient_storage_context(core_storage):
+            weights = ModelWeights.load(
+                manifest,
+                device,
+                shard=shard,
+                progress=progress,
+                dfly=config.dfly,
+                vision=not config.language_model_only,
+                expert_scale_compression=config.expert_scale_compression,
+                lm_head_quantization=config.lm_head_quantization,
+                swa_kv_quantization=config.swa_kv_quantization,
+                expert_prefill_terms=config.expert_prefill_terms,
+                draft_head_quantization=config.draft_head_quantization,
+                draft_body_quantization=config.draft_body_quantization,
+                online_mxfp8=config.online_mxfp8,
+                online_mxfp8_scope=config.online_mxfp8_scope,
+            )
+            from ignition.preparation.host_memory import release_page_cache
 
-    if (
-        config.dfly
-        and weights.config.draft is not None
-        and weights.config.draft.logit_correction_num_slots is not None
-        and max(config.speculative_widths, default=1) - 1 > weights.config.draft.logit_correction_num_slots
-    ):
-        raise ValueError(
-            f"Prepared draft depth ({max(config.speculative_widths) - 1}) exceeds checkpoint "
-            f"dfly_logit_correction_num_slots ({weights.config.draft.logit_correction_num_slots})"
+            release_page_cache(manifest.shard_paths)
+            release_unused()
+            torch.cuda.empty_cache()
+
+        if (
+            config.dfly
+            and weights.config.draft is not None
+            and weights.config.draft.logit_correction_num_slots is not None
+            and max(config.speculative_widths, default=1) - 1 > weights.config.draft.logit_correction_num_slots
+        ):
+            raise ValueError(
+                f"Prepared draft depth ({max(config.speculative_widths) - 1}) exceeds checkpoint "
+                f"dfly_logit_correction_num_slots ({weights.config.draft.logit_correction_num_slots})"
+            )
+
+        if progress is not None:
+            progress(f"Resident model tensors: {weights.allocated_bytes / (1 << 30):.3f} GiB")
+
+        sequence = torch.zeros(1, dtype=torch.int64, device=device)
+        frame = torch.zeros(1, dtype=torch.int32, device=device)
+        max_tokens = max(config.prefill_chunk_size, config.decode_tokens)
+        host_alloc = (
+            core_storage.host_allocate
+            if core_storage is not None
+            else _pinned_host_allocator(device)
         )
-
-    if progress is not None:
-        progress(f"Resident model tensors: {weights.allocated_bytes / (1 << 30):.3f} GiB")
-
-    sequence = torch.zeros(1, dtype=torch.int64, device=device)
-    frame = torch.zeros(1, dtype=torch.int32, device=device)
-    max_tokens = max(config.prefill_chunk_size, config.decode_tokens)
-    host_alloc = (
-        core_storage.host_allocate
-        if core_storage is not None
-        else _pinned_host_allocator(device)
-    )
-    grammar_readiness = grammar_delivery_enabled(shard=shard)
-    tables = Tables.prepare(
-        manifest,
-        weights.config,
-        tokens=max_tokens,
-        device=device,
-        sequence=sequence,
-        frame=frame,
-        host_allocator=host_alloc,
-        progress=progress,
-        extra_readiness_intervals=int(grammar_readiness),
-        engram_quantization=config.engram_quantization,
-        staging_dir=config.kernel_cache,
-    )
+        grammar_readiness = grammar_delivery_enabled(shard=shard)
+        tables = Tables.prepare(
+            manifest,
+            weights.config,
+            tokens=max_tokens,
+            device=device,
+            sequence=sequence,
+            frame=frame,
+            host_allocator=host_alloc,
+            progress=progress,
+            extra_readiness_intervals=int(grammar_readiness),
+            engram_quantization=config.engram_quantization,
+            staging_dir=config.kernel_cache,
+            preloaded_sources=preloaded_engram,
+            token_map_info=token_map_info,
+        )
+    except BaseException:
+        if preloaded_engram is not None and preloaded_engram[2] is not None:
+            preloaded_engram[2].close()
+        raise
     try:
         return _prepare_rank_after_tables(
             snapshot=snapshot,
