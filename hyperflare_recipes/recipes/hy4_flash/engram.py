@@ -14,9 +14,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 from functools import cached_property
 import math
+import os
 from pathlib import Path
+import re
 import shutil
 import tempfile
+import time
 
 import numpy as np
 import torch
@@ -63,7 +66,122 @@ _FP4_POSITIVE_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 _FP8_E4M3_MAX = 448.0
 _FP4_E2M1_MAX = 6.0
 _ENGRAM_NVFP4_MSE_FACTORS = (0.88, 1.00, 1.25, 1.50)
-_ENGRAM_STREAM_CHUNK_ROWS = 262_144
+_ENGRAM_STREAM_CHUNK_ROWS = 65_536
+_ENGRAM_EVICT_STRIDE_BYTES = 256 << 20
+_ENGRAM_RAMFS_THRESHOLD_BYTES = 1 << 30
+
+
+def _read_exact_into(fin, view: memoryview, *, layer: int) -> None:
+    filled = 0
+    total = len(view)
+    while filled < total:
+        n = fin.readinto(view[filled:])
+        if not n:
+            raise ValueError(f"truncated BF16 Engram read on layer {layer}")
+        filled += n
+
+
+def _advise_dontneed(fd: int, offset: int, length: int) -> None:
+    if length <= 0 or not hasattr(os, "posix_fadvise") or not hasattr(os, "POSIX_FADV_DONTNEED"):
+        return
+    try:
+        os.posix_fadvise(fd, offset, length, os.POSIX_FADV_DONTNEED)
+    except OSError:
+        pass
+
+
+def _advise_sequential(fd: int, offset: int, length: int) -> None:
+    if length <= 0 or not hasattr(os, "posix_fadvise") or not hasattr(os, "POSIX_FADV_SEQUENTIAL"):
+        return
+    try:
+        os.posix_fadvise(fd, offset, length, os.POSIX_FADV_SEQUENTIAL)
+    except OSError:
+        pass
+
+
+def _flush_and_evict(f, offset: int, length: int) -> None:
+    if length <= 0:
+        return
+    f.flush()
+    fd = f.fileno()
+    try:
+        if hasattr(os, "fdatasync"):
+            os.fdatasync(fd)
+        else:
+            os.fsync(fd)
+    except OSError:
+        pass
+    _advise_dontneed(fd, offset, length)
+
+
+def _mount_fstype(path: Path, mountinfo: Path = Path("/proc/self/mountinfo")) -> str | None:
+    """Return the Linux mount filesystem type containing ``path``, or None when unavailable."""
+    if os.name == "nt" or not mountinfo.is_file():
+        return None
+    target = path.resolve()
+    best_depth = -1
+    best_fs: str | None = None
+    try:
+        lines = mountinfo.read_text().splitlines()
+    except OSError:
+        return None
+    for line in lines:
+        if " - " not in line:
+            continue
+        left, right = line.split(" - ", 1)
+        fields = left.split()
+        right_fields = right.split()
+        if len(fields) < 5 or not right_fields:
+            continue
+        mount_raw = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), fields[4])
+        mount_path = Path(mount_raw)
+        if target == mount_path or target.is_relative_to(mount_path):
+            depth = len(mount_path.parts)
+            # Later mountinfo entries at the same mount point shadow earlier mounts.
+            if depth >= best_depth:
+                best_depth = depth
+                best_fs = right_fields[0]
+    return best_fs
+
+
+def _is_ram_backed_fs(path: Path, mountinfo: Path = Path("/proc/self/mountinfo")) -> bool:
+    return _mount_fstype(path, mountinfo) in ("tmpfs", "ramfs")
+
+
+def _resolve_staging_root(
+    staging_dir: Path | None,
+    snapshot: Path,
+    needed_bytes: int,
+    *,
+    mountinfo: Path = Path("/proc/self/mountinfo"),
+) -> Path | None:
+    """Select a disk-backed staging parent directory and reject RAM-backed tmpfs for multi-GiB tables."""
+    if staging_dir is not None:
+        root = Path(staging_dir)
+        root.mkdir(parents=True, exist_ok=True)
+        if needed_bytes >= _ENGRAM_RAMFS_THRESHOLD_BYTES and _is_ram_backed_fs(root, mountinfo):
+            raise RuntimeError(
+                f"Engram staging directory {root} is on a RAM-backed filesystem; "
+                f"staging {needed_bytes / (1 << 30):.2f} GiB would exhaust host/unified memory. "
+                "Set [paths] kernel_cache in config.toml to a directory on a disk-backed filesystem."
+            )
+        return root
+
+    default_tmp = Path(tempfile.gettempdir())
+    if needed_bytes < _ENGRAM_RAMFS_THRESHOLD_BYTES or not _is_ram_backed_fs(default_tmp, mountinfo):
+        return None
+    for candidate in (Path.home() / ".cache" / "flare", snapshot.parent):
+        try:
+            candidate.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            continue
+        if not _is_ram_backed_fs(candidate, mountinfo):
+            return candidate
+    raise RuntimeError(
+        f"default temporary directory {default_tmp} is RAM-backed and no disk-backed fallback was writable "
+        f"for {needed_bytes / (1 << 30):.2f} GiB of staged Engram tables; "
+        "set [paths] kernel_cache in config.toml to a directory on a disk-backed filesystem."
+    )
 
 
 class _StagedEngramDirectory:
@@ -188,30 +306,54 @@ def _stream_quantize_bf16_engram_table(
     device: torch.device,
     out_dir: Path,
     chunk_rows: int = _ENGRAM_STREAM_CHUNK_ROWS,
+    stage=None,
+    layer_label: str = "",
 ) -> tuple[FileSource, FileSource, float | None]:
-    """Stream-quantize a checkpoint BF16 Engram table into raw staged weight and scale plane files."""
+    """Stream-quantize a BF16 Engram table with bounded page cache and reusable host buffers."""
     row_bytes_in = ENGRAM_HEAD_DIM * 2
+    total_in_bytes = rows * row_bytes_in
     w_path = out_dir / f"engram_layer_{layer}_weights.bin"
     s_path = out_dir / f"engram_layer_{layer}_scales.bin"
+    in_buf = bytearray(min(rows, chunk_rows) * row_bytes_in)
+    in_mv = memoryview(in_buf)
+    report_step = max(chunk_rows, rows // 10)
 
     global_scale: float | None = None
     if target_format == "nvfp4":
         max_abs = 1e-6
+        t_scan = time.monotonic()
+        next_scan_report = report_step
         with open(src_path, "rb") as fin:
+            fin_fd = fin.fileno()
+            _advise_sequential(fin_fd, src_offset, total_in_bytes)
             fin.seek(src_offset)
+            evict_start = src_offset
+            cur_in = src_offset
             for start in range(0, rows, chunk_rows):
                 count = min(chunk_rows, rows - start)
-                raw = fin.read(count * row_bytes_in)
-                if len(raw) != count * row_bytes_in:
-                    raise ValueError(f"truncated BF16 Engram read on layer {layer}")
+                nbytes = count * row_bytes_in
+                _read_exact_into(fin, in_mv[:nbytes], layer=layer)
+                cur_in += nbytes
                 chunk = (
-                    torch.frombuffer(bytearray(raw), dtype=torch.uint8)
+                    torch.frombuffer(in_buf, dtype=torch.uint8, count=nbytes)
                     .view(torch.bfloat16)
                     .view(count, ENGRAM_HEAD_DIM)
                     .to(device)
                 )
                 max_abs = max(max_abs, float(chunk.abs().amax().item()))
                 del chunk
+                if cur_in - evict_start >= _ENGRAM_EVICT_STRIDE_BYTES:
+                    _advise_dontneed(fin_fd, evict_start, cur_in - evict_start)
+                    evict_start = cur_in
+                done = start + count
+                if stage is not None and (done >= next_scan_report or done == rows):
+                    pct = int((100 * done) // max(1, rows))
+                    elapsed = max(1e-3, time.monotonic() - t_scan)
+                    mib_s = ((cur_in - src_offset) / (1 << 20)) / elapsed
+                    stage.update(f"{layer_label} (scan {pct}%, {mib_s:.0f} MiB/s in)")
+                    while next_scan_report <= done:
+                        next_scan_report += report_step
+            _advise_dontneed(fin_fd, evict_start, cur_in - evict_start)
         global_scale = max_abs / (_FP8_E4M3_MAX * 4.0)
         row_bytes_out = ENGRAM_NVFP4_ROW_BYTES
         scale_bytes_out = ENGRAM_NVFP4_SCALE_BYTES
@@ -219,15 +361,25 @@ def _stream_quantize_bf16_engram_table(
         row_bytes_out = ENGRAM_HEAD_DIM
         scale_bytes_out = ENGRAM_FP8_SCALE_BYTES
 
+    t0 = time.monotonic()
+    next_report = report_step
     with open(src_path, "rb") as fin, open(w_path, "wb") as fw, open(s_path, "wb") as fs:
+        fin_fd = fin.fileno()
+        _advise_sequential(fin_fd, src_offset, total_in_bytes)
         fin.seek(src_offset)
+        in_evict_start = src_offset
+        cur_in = src_offset
+        w_evict_start = 0
+        cur_w = 0
+        s_evict_start = 0
+        cur_s = 0
         for start in range(0, rows, chunk_rows):
             count = min(chunk_rows, rows - start)
-            raw = fin.read(count * row_bytes_in)
-            if len(raw) != count * row_bytes_in:
-                raise ValueError(f"truncated BF16 Engram read on layer {layer}")
+            nbytes = count * row_bytes_in
+            _read_exact_into(fin, in_mv[:nbytes], layer=layer)
+            cur_in += nbytes
             chunk = (
-                torch.frombuffer(bytearray(raw), dtype=torch.uint8)
+                torch.frombuffer(in_buf, dtype=torch.uint8, count=nbytes)
                 .view(torch.bfloat16)
                 .view(count, ENGRAM_HEAD_DIM)
                 .to(device)
@@ -237,10 +389,37 @@ def _stream_quantize_bf16_engram_table(
                 q_t, s_t = quantize_engram_nvfp4_chunk(chunk, global_scale)
             else:
                 q_t, s_t = quantize_engram_fp8_chunk(chunk)
-            fw.write(q_t.view(torch.uint8).cpu().numpy().tobytes())
-            fs.write(s_t.view(torch.uint8).cpu().numpy().tobytes())
+            q_cpu = q_t.contiguous().view(torch.uint8).reshape(-1).cpu()
+            s_cpu = s_t.contiguous().view(torch.uint8).reshape(-1).cpu()
             del chunk, q_t, s_t
+            fw.write(memoryview(q_cpu.numpy()))
+            fs.write(memoryview(s_cpu.numpy()))
+            cur_w += count * row_bytes_out
+            cur_s += count * scale_bytes_out
+            del q_cpu, s_cpu
 
+            if cur_in - in_evict_start >= _ENGRAM_EVICT_STRIDE_BYTES:
+                _advise_dontneed(fin_fd, in_evict_start, cur_in - in_evict_start)
+                in_evict_start = cur_in
+            if cur_w - w_evict_start >= _ENGRAM_EVICT_STRIDE_BYTES:
+                _flush_and_evict(fw, w_evict_start, cur_w - w_evict_start)
+                w_evict_start = cur_w
+                _flush_and_evict(fs, s_evict_start, cur_s - s_evict_start)
+                s_evict_start = cur_s
+            done = start + count
+            if stage is not None and (done >= next_report or done == rows):
+                pct = int((100 * done) // max(1, rows))
+                elapsed = max(1e-3, time.monotonic() - t0)
+                mib_s = (cur_w / (1 << 20)) / elapsed
+                stage.update(f"{layer_label} ({pct}%, {mib_s:.0f} MiB/s out)")
+                while next_report <= done:
+                    next_report += max(chunk_rows, rows // 10)
+
+        _advise_dontneed(fin_fd, in_evict_start, cur_in - in_evict_start)
+        _flush_and_evict(fw, w_evict_start, cur_w - w_evict_start)
+        _flush_and_evict(fs, s_evict_start, cur_s - s_evict_start)
+
+    del in_mv, in_buf
     if device.type == "cuda":
         torch.cuda.empty_cache()
 
@@ -316,8 +495,6 @@ class LayerHashSpec:
     global_scale: float | None = None
 
 
-
-
 def resolve_engram_table_sources(
     manifest,
     config,
@@ -348,19 +525,20 @@ def resolve_engram_table_sources(
             and f"model.layers.{layer}.engram_layer.multi_head_embedding.embedding.weight" in manifest.tensors
         ]
         if bf16_layers:
-            staged = _StagedEngramDirectory(staging_dir)
             per_row = (
                 (ENGRAM_NVFP4_ROW_BYTES + ENGRAM_NVFP4_SCALE_BYTES)
                 if bf16_target == "nvfp4"
                 else (ENGRAM_HEAD_DIM + ENGRAM_FP8_SCALE_BYTES)
             )
             needed_bytes = sum(sum(config.engram_head_vocab_sizes[layer]) * per_row for layer in bf16_layers)
+            resolved_root = _resolve_staging_root(staging_dir, manifest.snapshot, needed_bytes)
+            staged = _StagedEngramDirectory(resolved_root)
             free_bytes = shutil.disk_usage(staged.path).free
             if free_bytes < needed_bytes:
                 raise RuntimeError(
                     f"insufficient staging disk space in {staged.path} for BF16->{bf16_target} Engram tables: "
                     f"need {needed_bytes / (1 << 30):.2f} GiB, available {free_bytes / (1 << 30):.2f} GiB "
-                    "(pass --cache-dir on a filesystem with sufficient free space)"
+                    "(set [paths] kernel_cache in config.toml to a filesystem with sufficient free space)"
                 )
 
         for index, layer in enumerate(config.engram_layers):
@@ -447,10 +625,9 @@ def resolve_engram_table_sources(
                         f"{bf16_name}: expected BF16 ({rows}, {ENGRAM_HEAD_DIM}), "
                         f"got {bf16_meta.dtype} {bf16_meta.shape}"
                     )
+                layer_label = f"quantizing BF16 layer {layer} ({index + 1}/{len(config.engram_layers)}) -> {bf16_target}"
                 if stage is not None:
-                    stage.update(
-                        f"quantizing BF16 layer {layer} ({index + 1}/{len(config.engram_layers)}) -> {bf16_target}"
-                    )
+                    stage.update(layer_label)
                 w_src, s_src, global_scale = _stream_quantize_bf16_engram_table(
                     src_path=manifest.snapshot / bf16_meta.shard,
                     src_offset=bf16_meta.offset,
@@ -459,6 +636,8 @@ def resolve_engram_table_sources(
                     target_format=bf16_target,
                     device=device,
                     out_dir=staged.path,
+                    stage=stage,
+                    layer_label=layer_label,
                 )
                 if bf16_target == "nvfp4":
                     encoding = "NVFP4_E4M3_GLOBAL"
@@ -518,25 +697,15 @@ class Tables:
         if self.staged_dir is not None:
             self.staged_dir.close()
 
-    @classmethod
-    def prepare(cls, manifest, config, *, tokens: int, device: torch.device, sequence: torch.Tensor,
-                frame: torch.Tensor, host_allocator, progress=None,
-                extra_readiness_intervals: int = 0,
-                engram_quantization: str | None = None,
-                staging_dir: Path | None = None) -> Tables:
-        if engram_quantization not in (None, "nvfp4", "fp8"):
-            raise ValueError(
-                f"Hy4-flash engram_quantization must be None, 'nvfp4', or 'fp8', got {engram_quantization!r}"
-            )
+    @staticmethod
+    def load_token_map(manifest, config) -> tuple[tuple[int, ...], int, int]:
+        """Load the checkpoint's frozen normalized Engram vocabulary map."""
         from safetensors import safe_open
 
         text = config.text
         pad_id = int(text["engram_pad_id"])
-        seed = int(text["engram_seed"])
         if not config.engram_layers:
             raise ValueError("Hy4-flash requires declared Engram layers")
-
-        # Load the checkpoint's frozen normalized vocabulary map from the first Engram layer.
         first_layer = config.engram_layers[0]
         lt_name = f"model.layers.{first_layer}.engram_layer.lookup_table"
         lt_meta = manifest.tensors[lt_name]
@@ -545,23 +714,51 @@ class Tables:
         if len(lookup) > VOCABULARY:
             raise ValueError(f"{lt_name}: lookup_table length {len(lookup)} exceeds vocabulary {VOCABULARY}")
         token_map, compressed_vocab = _build_token_map(lookup, pad_id)
+        return tuple(token_map), pad_id, compressed_vocab
+
+    @classmethod
+    def prepare(cls, manifest, config, *, tokens: int, device: torch.device, sequence: torch.Tensor,
+                frame: torch.Tensor, host_allocator, progress=None,
+                extra_readiness_intervals: int = 0,
+                engram_quantization: str | None = None,
+                staging_dir: Path | None = None,
+                preloaded_sources: tuple[
+                    tuple[LayerHashSpec, ...],
+                    dict[int, tuple[FileSource, FileSource]],
+                    _StagedEngramDirectory | None,
+                ] | None = None,
+                token_map_info: tuple[tuple[int, ...], int, int] | None = None) -> Tables:
+        if engram_quantization not in (None, "nvfp4", "fp8"):
+            raise ValueError(
+                f"Hy4-flash engram_quantization must be None, 'nvfp4', or 'fp8', got {engram_quantization!r}"
+            )
+        token_map, pad_id, compressed_vocab = (
+            token_map_info if token_map_info is not None else cls.load_token_map(manifest, config)
+        )
+        seed = int(config.text["engram_seed"])
 
         inputs: dict[int, EngramInputs] = {}
         mailboxes: dict[int, object] = {}
         timings = ReadinessTimings.allocate(frame, len(config.engram_layers) + extra_readiness_intervals)
-        staged: _StagedEngramDirectory | None = None
+        staged: _StagedEngramDirectory | None = None if preloaded_sources is None else preloaded_sources[2]
         try:
-            with phase(progress, "Prepare Engram tables") as stage:
-                specs, sources, staged = resolve_engram_table_sources(
-                    manifest,
-                    config,
-                    compressed_vocab=compressed_vocab,
-                    seed=seed,
-                    device=device,
-                    engram_quantization=engram_quantization,
-                    staging_dir=staging_dir,
-                    stage=stage,
-                )
+            phase_title = (
+                "Bind Engram delivery buffers" if preloaded_sources is not None else "Prepare Engram tables"
+            )
+            with phase(progress, phase_title) as stage:
+                if preloaded_sources is not None:
+                    specs, sources, staged = preloaded_sources
+                else:
+                    specs, sources, staged = resolve_engram_table_sources(
+                        manifest,
+                        config,
+                        compressed_vocab=compressed_vocab,
+                        seed=seed,
+                        device=device,
+                        engram_quantization=engram_quantization,
+                        staging_dir=staging_dir,
+                        stage=stage,
+                    )
                 for index, spec in enumerate(specs):
                     inputs[spec.layer] = EngramInputs.allocate(
                         tokens,
@@ -577,9 +774,12 @@ class Tables:
                         f"engram_{spec.layer}_requests", (tokens * ENGRAM_HEADS + 1,), torch.int64
                     )
                     mailboxes[spec.layer].host_view.zero_()
-                total_gib = sum(src.nbytes for pair in sources.values() for src in pair) / (1 << 30)
-                enc_label = "/".join(sorted({spec.encoding for spec in specs}))
-                stage.update(f"{total_gib:.2f} GiB across {len(specs)} {enc_label} tables")
+                if preloaded_sources is not None:
+                    stage.update(f"{len(specs)} tables")
+                else:
+                    total_gib = sum(src.nbytes for pair in sources.values() for src in pair) / (1 << 30)
+                    enc_label = "/".join(sorted({spec.encoding for spec in specs}))
+                    stage.update(f"{total_gib:.2f} GiB across {len(specs)} {enc_label} tables")
 
             return cls(
                 specs=specs,

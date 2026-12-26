@@ -1804,3 +1804,166 @@ def test_bf16_engram_stream_quantization_nvfp4_fp8_and_cleanup(tmp_path):
             device=torch.device("cpu"),
             engram_quantization="nvfp4",
         )
+
+
+def test_engram_mount_detection_and_staging_root(tmp_path):
+    from hyperflare_recipes.recipes.hy4_flash.engram import (
+        _is_ram_backed_fs,
+        _mount_fstype,
+        _resolve_staging_root,
+    )
+
+    ram_dir = (tmp_path / "ram_stage").resolve()
+    ram_dir.mkdir()
+    disk_under_ram = (ram_dir / "disk").resolve()
+    disk_under_ram.mkdir()
+    spaced_dir = (tmp_path / "my stage").resolve()
+    spaced_dir.mkdir()
+    snap_dir = (tmp_path / "snap").resolve()
+    snap_dir.mkdir()
+
+    def _esc(p: Path) -> str:
+        return str(p).replace(" ", r"\040")
+
+    mountinfo = tmp_path / "mountinfo"
+    mountinfo.write_text(
+        "\n".join(
+            [
+                "1 0 0:1 / / rw - rootfs rootfs rw",
+                "2 1 8:1 / / rw - ext4 /dev/nvme0n1p1 rw",
+                f"3 2 0:2 / {_esc(ram_dir)} rw - tmpfs tmpfs rw",
+                f"4 3 8:2 / {_esc(disk_under_ram)} rw - ext4 /dev/nvme0n1p2 rw",
+                f"5 2 0:3 / {_esc(spaced_dir)} rw - tmpfs tmpfs rw",
+            ]
+        )
+        + "\n"
+    )
+
+    assert _mount_fstype(snap_dir, mountinfo) == "ext4"
+    assert _mount_fstype(ram_dir, mountinfo) == "tmpfs"
+    assert _mount_fstype(disk_under_ram, mountinfo) == "ext4"
+    assert _mount_fstype(spaced_dir, mountinfo) == "tmpfs"
+    assert _is_ram_backed_fs(ram_dir, mountinfo)
+    assert not _is_ram_backed_fs(disk_under_ram, mountinfo)
+
+    # Multi-GiB explicit staging on tmpfs is rejected; sub-GiB is allowed; disk mount is allowed.
+    with pytest.raises(RuntimeError, match=r"\[paths\] kernel_cache"):
+        _resolve_staging_root(ram_dir, snap_dir, 2 << 30, mountinfo=mountinfo)
+    assert _resolve_staging_root(ram_dir, snap_dir, 64 << 20, mountinfo=mountinfo) == ram_dir
+    assert _resolve_staging_root(disk_under_ram, snap_dir, 2 << 30, mountinfo=mountinfo) == disk_under_ram
+
+
+def test_bf16_engram_multichunk_streaming_and_token_map(tmp_path):
+    from safetensors.torch import save_file
+    from ignition.preparation.checkpoint import inspect_indexed_checkpoint
+    from hyperflare_recipes.recipes.hy4_flash.config import ModelConfig
+    from hyperflare_recipes.recipes.hy4_flash.engram import (
+        ENGRAM_HEAD_DIM,
+        Tables,
+        _stream_quantize_bf16_engram_table,
+        quantize_engram_fp8_chunk,
+        quantize_engram_nvfp4_chunk,
+    )
+
+    gen = torch.Generator().manual_seed(123)
+    bf16 = (torch.randn(64, ENGRAM_HEAD_DIM, generator=gen) * 0.4).to(torch.bfloat16)
+    bf16[0] = 0.0
+    bf16[13] = 0.0
+
+    prefix = b"\xaa" * 37
+    raw_file = tmp_path / "table.bin"
+    raw_bytes = bf16.contiguous().view(torch.uint8).numpy().tobytes()
+    raw_file.write_bytes(prefix + raw_bytes)
+
+    class _Recorder:
+        def __init__(self):
+            self.messages: list[str] = []
+
+        def update(self, msg: str) -> None:
+            self.messages.append(msg)
+
+    # 1. Multi-chunk NVFP4 with uneven tail (64 = 4*13 + 12) matches single-chunk bit-for-bit.
+    nvfp4_dir = tmp_path / "nvfp4"
+    nvfp4_dir.mkdir()
+    rec_nvfp4 = _Recorder()
+    w_src, s_src, gscale = _stream_quantize_bf16_engram_table(
+        src_path=raw_file,
+        src_offset=len(prefix),
+        rows=64,
+        layer=1,
+        target_format="nvfp4",
+        device=torch.device("cpu"),
+        out_dir=nvfp4_dir,
+        chunk_rows=13,
+        stage=rec_nvfp4,
+        layer_label="quantizing BF16 layer 1 (1/4) -> nvfp4",
+    )
+    assert gscale is not None
+    ref_w, ref_s = quantize_engram_nvfp4_chunk(bf16, gscale)
+    assert w_src.path.read_bytes() == ref_w.view(torch.uint8).numpy().tobytes()
+    assert s_src.path.read_bytes() == ref_s.view(torch.uint8).numpy().tobytes()
+    assert any("scan 100%" in m and "MiB/s in" in m for m in rec_nvfp4.messages)
+    assert any("100%" in m and "MiB/s out" in m for m in rec_nvfp4.messages)
+
+    # 2. Multi-chunk FP8 with uneven tail matches single-chunk bit-for-bit.
+    fp8_dir = tmp_path / "fp8"
+    fp8_dir.mkdir()
+    rec_fp8 = _Recorder()
+    w_fp8, s_fp8, gscale_fp8 = _stream_quantize_bf16_engram_table(
+        src_path=raw_file,
+        src_offset=len(prefix),
+        rows=64,
+        layer=11,
+        target_format="fp8",
+        device=torch.device("cpu"),
+        out_dir=fp8_dir,
+        chunk_rows=13,
+        stage=rec_fp8,
+        layer_label="quantizing BF16 layer 11 (2/4) -> fp8",
+    )
+    assert gscale_fp8 is None
+    ref_qf, ref_sf = quantize_engram_fp8_chunk(bf16)
+    assert w_fp8.path.read_bytes() == ref_qf.view(torch.uint8).numpy().tobytes()
+    assert s_fp8.path.read_bytes() == ref_sf.view(torch.uint8).numpy().tobytes()
+    assert any("100%" in m and "MiB/s out" in m for m in rec_fp8.messages)
+
+    # 3. Truncated input raises cleanly.
+    trunc_file = tmp_path / "trunc.bin"
+    trunc_file.write_bytes(raw_bytes[:-4])
+    with pytest.raises(ValueError, match="truncated BF16 Engram read on layer 1"):
+        _stream_quantize_bf16_engram_table(
+            src_path=trunc_file,
+            src_offset=0,
+            rows=64,
+            layer=1,
+            target_format="fp8",
+            device=torch.device("cpu"),
+            out_dir=fp8_dir,
+            chunk_rows=13,
+        )
+
+    # 4. Tables.load_token_map loads normalized vocabulary mapping before weight loading.
+    raw = _synthetic_config_dict()
+    raw["text_config"]["engram_pad_id"] = 2
+    snap = tmp_path / "tok_snap"
+    snap.mkdir()
+    (snap / "config.json").write_text(json.dumps(raw))
+    shard_name = "model-00001-of-00001.safetensors"
+    save_file(
+        {"model.layers.1.engram_layer.lookup_table": torch.tensor([0, 1, 2, 1, 3, 2], dtype=torch.int64)},
+        str(snap / shard_name),
+    )
+    (snap / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "metadata": {"total_size": (snap / shard_name).stat().st_size},
+                "weight_map": {"model.layers.1.engram_layer.lookup_table": shard_name},
+            }
+        )
+    )
+    manifest = inspect_indexed_checkpoint(snap)
+    cfg = ModelConfig.load(snap, manifest=manifest)
+    token_map, pad_id, compressed_vocab = Tables.load_token_map(manifest, cfg)
+    assert pad_id == 2
+    assert token_map[:6] == (0, 1, 2, 1, 3, 2)
+    assert compressed_vocab == 4
