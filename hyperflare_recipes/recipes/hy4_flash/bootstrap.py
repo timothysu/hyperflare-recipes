@@ -192,6 +192,10 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.swa_kv_quantization.swa_kv_quantization
 
     @property
+    def engram_quantization(self) -> str | None:
+        return self.parameters.engram_quantization.engram_quantization
+
+    @property
     def expert_prefill_terms(self) -> int:
         return self.parameters.expert_prefill.expert_prefill_terms
 
@@ -216,6 +220,8 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("Hy4-flash lm_head quantization must be omitted or 'bf12'")
         if self.swa_kv_quantization not in (None, "mxfp8"):
             raise ValueError("Hy4-flash SWA kv_b quantization must be omitted or 'mxfp8'")
+        if self.engram_quantization not in (None, "nvfp4", "fp8"):
+            raise ValueError("Hy4-flash Engram quantization must be omitted, 'nvfp4', or 'fp8'")
         if self.expert_prefill_terms not in (1, 2):
             raise ValueError("Hy4-flash expert prefill terms must be 1 or 2")
         if self.draft_head_quantization not in (None, "nvfp4", "mxfp8"):
@@ -230,15 +236,15 @@ class PreparationConfig(BasePreparationConfig):
             not self.dfly or max(self.speculative_widths, default=1) <= 1
         ):
             raise ValueError("--draft-body-quantization requires enabled learned speculation with positive draft depth")
-        if self.online_mxfp8_scope not in ("all", "draft", "draft-head"):
-            raise ValueError("Hy4-flash online MXFP8 scope must be 'all', 'draft', or 'draft-head'")
-        if self.parameters.online_mxfp8.scope not in (None, "all", "draft", "draft-head"):
-            raise ValueError("Hy4-flash online MXFP8 scope must be 'all', 'draft', or 'draft-head'")
+        if self.online_mxfp8_scope not in ("all", "target-dense", "draft", "draft-head"):
+            raise ValueError("Hy4-flash online MXFP8 scope must be 'all', 'target-dense', 'draft', or 'draft-head'")
+        if self.parameters.online_mxfp8.scope not in (None, "all", "target-dense", "draft", "draft-head"):
+            raise ValueError("Hy4-flash online MXFP8 scope must be 'all', 'target-dense', 'draft', or 'draft-head'")
         if self.parameters.online_mxfp8.scope not in (None, "all") and not self.online_mxfp8:
             raise ValueError("--online-mxfp8-scope requires --online-mxfp8")
         if self.lm_head_quantization == "bf12" and self.online_mxfp8 and self.online_mxfp8_scope in ("all", "draft-head"):
             raise ValueError("--lm-head-quantization bf12 conflicts with --online-mxfp8-scope " + self.online_mxfp8_scope)
-        if self.draft_body_quantization == "bf12" and self.online_mxfp8:
+        if self.draft_body_quantization == "bf12" and self.online_mxfp8 and self.online_mxfp8_scope != "target-dense":
             raise ValueError("--draft-body-quantization bf12 conflicts with --online-mxfp8")
         if len(self.devices) != 1 or any(type(d) is not int or d < 0 for d in self.devices):
             raise ValueError("Hy4-flash preparation requires a single CUDA device (TP=1)")
@@ -377,8 +383,50 @@ def prepare_rank(
         host_allocator=host_alloc,
         progress=progress,
         extra_readiness_intervals=int(grammar_readiness),
+        engram_quantization=config.engram_quantization,
+        staging_dir=config.kernel_cache,
     )
+    try:
+        return _prepare_rank_after_tables(
+            snapshot=snapshot,
+            metadata_path=metadata_path,
+            manifest=manifest,
+            template=template,
+            frontend=frontend,
+            config=config,
+            shard=shard,
+            device=device,
+            weights=weights,
+            tables=tables,
+            sequence=sequence,
+            frame=frame,
+            grammar_readiness=grammar_readiness,
+            progress=progress,
+            core_storage=core_storage,
+        )
+    except BaseException:
+        tables.close()
+        raise
 
+
+def _prepare_rank_after_tables(
+    *,
+    snapshot: Path,
+    metadata_path: Path,
+    manifest,
+    template: dict,
+    frontend: dict,
+    config: PreparationConfig,
+    shard: TensorParallelShard,
+    device: torch.device,
+    weights: ModelWeights,
+    tables: Tables,
+    sequence: torch.Tensor,
+    frame: torch.Tensor,
+    grammar_readiness: bool,
+    progress,
+    core_storage,
+) -> PreparedModel:
     with phase(progress, "Allocate model state"):
         dfly_active = config.dfly and weights.draft is not None
         layout = continuation_layout(weights.config, dfly=dfly_active)
@@ -449,6 +497,8 @@ def prepare_rank(
             identity_payload["lm_head_quantization"] = config.lm_head_quantization
         if config.swa_kv_quantization is not None:
             identity_payload["swa_kv_quantization"] = config.swa_kv_quantization
+        if config.engram_quantization is not None or tables.staged_dir is not None:
+            identity_payload["engram_encodings"] = [spec.encoding for spec in tables.specs]
         if config.draft_body_quantization is not None:
             identity_payload["draft_body_quantization"] = config.draft_body_quantization
         if config.online_mxfp8:
@@ -930,7 +980,7 @@ def prepare_rank(
             vision_prefill,
             feature_pool,
         ),
-        close_resources=tuple(c for c in (scoring, grammar_delivery) if c is not None),
+        close_resources=tuple(c for c in (scoring, grammar_delivery, tables) if c is not None),
     )
 
 

@@ -13,6 +13,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import cached_property
+import math
+from pathlib import Path
+import shutil
+import tempfile
 
 import numpy as np
 import torch
@@ -55,6 +59,196 @@ _FP4_SIGNED_VALUES = (
     0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
     -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
 )
+_FP4_POSITIVE_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+_FP8_E4M3_MAX = 448.0
+_FP4_E2M1_MAX = 6.0
+_ENGRAM_NVFP4_MSE_FACTORS = (0.88, 1.00, 1.25, 1.50)
+_ENGRAM_STREAM_CHUNK_ROWS = 262_144
+
+
+class _StagedEngramDirectory:
+    """Owned temporary directory storing stream-quantized BF16 Engram planes until model close."""
+
+    def __init__(self, staging_dir: Path | None = None):
+        base = None
+        if staging_dir is not None:
+            base = Path(staging_dir)
+            base.mkdir(parents=True, exist_ok=True)
+        self._tempdir = tempfile.TemporaryDirectory(prefix="hy4-engram-", dir=base)
+        self.path = Path(self._tempdir.name)
+        self._closed = False
+
+    def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            self._tempdir.cleanup()
+
+
+def _quantize_e2m1_rtne(x: torch.Tensor, pos_grid: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Round-to-nearest-even FP4 E2M1 quantization matching Blackwell cvt.rn.satfinite.e2m1x2.f32."""
+    neg = x < 0
+    sign_bit = neg.to(torch.uint8) << 3
+    ax = x.abs()
+    code = (
+        (ax > 0.25).to(torch.uint8)
+        + (ax >= 0.75).to(torch.uint8)
+        + (ax > 1.25).to(torch.uint8)
+        + (ax >= 1.75).to(torch.uint8)
+        + (ax > 2.5).to(torch.uint8)
+        + (ax >= 3.5).to(torch.uint8)
+        + (ax > 5.0).to(torch.uint8)
+    )
+    deq = pos_grid[code.long()]
+    deq = torch.where(neg, -deq, deq)
+    return (code | sign_bit), deq
+
+
+@torch.no_grad()
+def quantize_engram_nvfp4_chunk(
+    chunk: torch.Tensor,
+    global_scale: float,
+    *,
+    mse_factors: tuple[float, ...] = _ENGRAM_NVFP4_MSE_FACTORS,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize a ``[N, 96]`` BF16/FP32 Engram chunk into ``(uint8 [N, 48], float8_e4m3fn [N, 6])``."""
+    if chunk.ndim != 2 or chunk.shape[1] != ENGRAM_HEAD_DIM:
+        raise ValueError(f"expected Engram chunk shape (N, {ENGRAM_HEAD_DIM}), got {tuple(chunk.shape)}")
+    if not (math.isfinite(global_scale) and global_scale > 0.0):
+        raise ValueError(f"global_scale must be positive finite, got {global_scale!r}")
+    n = chunk.shape[0]
+    w = chunk.float().view(n, ENGRAM_NVFP4_SCALE_BYTES, ENGRAM_NVFP4_SCALE_BLOCK)
+    block_amax = w.abs().amax(dim=-1)
+    base_scale = block_amax / (_FP4_E2M1_MAX * global_scale)
+
+    pos_grid = torch.tensor(_FP4_POSITIVE_VALUES, dtype=torch.float32, device=chunk.device)
+    best_err = torch.full((n, ENGRAM_NVFP4_SCALE_BYTES), float("inf"), dtype=torch.float32, device=chunk.device)
+    best_scale_fp8 = torch.zeros(
+        (n, ENGRAM_NVFP4_SCALE_BYTES), dtype=torch.float8_e4m3fn, device=chunk.device
+    )
+    best_codes = torch.zeros(
+        (n, ENGRAM_NVFP4_SCALE_BYTES, ENGRAM_NVFP4_SCALE_BLOCK), dtype=torch.uint8, device=chunk.device
+    )
+    min_fp8 = float(torch.finfo(torch.float8_e4m3fn).tiny)
+    zero_mask = block_amax == 0.0
+
+    for factor in mse_factors:
+        cand_fp8 = (base_scale * factor).clamp(0.0, _FP8_E4M3_MAX).to(torch.float8_e4m3fn)
+        cand_f32 = cand_fp8.float()
+        eff_scale = cand_f32 * global_scale
+        inv_eff = torch.where(eff_scale > 0.0, eff_scale.reciprocal(), torch.zeros_like(eff_scale))
+        codes, deq_q = _quantize_e2m1_rtne(w * inv_eff.unsqueeze(-1), pos_grid)
+        err = (w - deq_q * eff_scale.unsqueeze(-1)).square().sum(dim=-1)
+        err = torch.where(zero_mask & (cand_f32 > min_fp8), torch.full_like(err, float("inf")), err)
+        improved = err < best_err
+        best_err = torch.where(improved, err, best_err)
+        best_scale_fp8 = torch.where(improved, cand_fp8, best_scale_fp8)
+        best_codes = torch.where(improved.unsqueeze(-1), codes, best_codes)
+
+    flat_codes = best_codes.view(n, ENGRAM_HEAD_DIM)
+    packed = ((flat_codes[:, 0::2] & 0x0F) | ((flat_codes[:, 1::2] & 0x0F) << 4)).contiguous()
+    return packed, best_scale_fp8.contiguous()
+
+
+@torch.no_grad()
+def quantize_engram_fp8_chunk(chunk: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize a ``[N, 96]`` BF16/FP32 Engram chunk into ``(float8_e4m3fn [N, 96], uint8 E8M0 [N, 3])``."""
+    if chunk.ndim != 2 or chunk.shape[1] != ENGRAM_HEAD_DIM:
+        raise ValueError(f"expected Engram chunk shape (N, {ENGRAM_HEAD_DIM}), got {tuple(chunk.shape)}")
+    n = chunk.shape[0]
+    blocks = chunk.float().view(n, ENGRAM_FP8_SCALE_BYTES, ENGRAM_FP8_SCALE_BLOCK)
+    amax = blocks.abs().amax(dim=-1)
+    ratio = (amax / _FP8_E4M3_MAX).clamp_min(2.0 ** -127)
+    exp_hi = torch.ceil(torch.log2(ratio)).clamp(-127.0, 127.0)
+    exp_hi = torch.where(amax > 0.0, exp_hi, torch.zeros_like(exp_hi))
+    exp_lo = (exp_hi - 1.0).clamp(-127.0, 127.0)
+
+    def _eval(exp_cand: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        inv_s = torch.where(amax > 0.0, torch.exp2(-exp_cand), torch.zeros_like(exp_cand))
+        s = torch.where(amax > 0.0, torch.exp2(exp_cand), torch.zeros_like(exp_cand))
+        q_c = (blocks * inv_s.unsqueeze(-1)).clamp(-_FP8_E4M3_MAX, _FP8_E4M3_MAX).to(torch.float8_e4m3fn)
+        err = (blocks - q_c.float() * s.unsqueeze(-1)).square().sum(dim=-1)
+        return q_c, err
+
+    q_hi, err_hi = _eval(exp_hi)
+    q_lo, err_lo = _eval(exp_lo)
+    use_lo = (amax > 0.0) & (err_lo < err_hi)
+    best_exp = torch.where(use_lo, exp_lo, exp_hi)
+    best_q = torch.where(use_lo.unsqueeze(-1), q_lo, q_hi)
+    scale_u8 = (best_exp.to(torch.int32) + 127).to(torch.uint8)
+    return best_q.view(n, ENGRAM_HEAD_DIM).contiguous(), scale_u8.contiguous()
+
+
+def _stream_quantize_bf16_engram_table(
+    *,
+    src_path: Path,
+    src_offset: int,
+    rows: int,
+    layer: int,
+    target_format: str,
+    device: torch.device,
+    out_dir: Path,
+    chunk_rows: int = _ENGRAM_STREAM_CHUNK_ROWS,
+) -> tuple[FileSource, FileSource, float | None]:
+    """Stream-quantize a checkpoint BF16 Engram table into raw staged weight and scale plane files."""
+    row_bytes_in = ENGRAM_HEAD_DIM * 2
+    w_path = out_dir / f"engram_layer_{layer}_weights.bin"
+    s_path = out_dir / f"engram_layer_{layer}_scales.bin"
+
+    global_scale: float | None = None
+    if target_format == "nvfp4":
+        max_abs = 1e-6
+        with open(src_path, "rb") as fin:
+            fin.seek(src_offset)
+            for start in range(0, rows, chunk_rows):
+                count = min(chunk_rows, rows - start)
+                raw = fin.read(count * row_bytes_in)
+                if len(raw) != count * row_bytes_in:
+                    raise ValueError(f"truncated BF16 Engram read on layer {layer}")
+                chunk = (
+                    torch.frombuffer(bytearray(raw), dtype=torch.uint8)
+                    .view(torch.bfloat16)
+                    .view(count, ENGRAM_HEAD_DIM)
+                    .to(device)
+                )
+                max_abs = max(max_abs, float(chunk.abs().amax().item()))
+                del chunk
+        global_scale = max_abs / (_FP8_E4M3_MAX * 4.0)
+        row_bytes_out = ENGRAM_NVFP4_ROW_BYTES
+        scale_bytes_out = ENGRAM_NVFP4_SCALE_BYTES
+    else:
+        row_bytes_out = ENGRAM_HEAD_DIM
+        scale_bytes_out = ENGRAM_FP8_SCALE_BYTES
+
+    with open(src_path, "rb") as fin, open(w_path, "wb") as fw, open(s_path, "wb") as fs:
+        fin.seek(src_offset)
+        for start in range(0, rows, chunk_rows):
+            count = min(chunk_rows, rows - start)
+            raw = fin.read(count * row_bytes_in)
+            if len(raw) != count * row_bytes_in:
+                raise ValueError(f"truncated BF16 Engram read on layer {layer}")
+            chunk = (
+                torch.frombuffer(bytearray(raw), dtype=torch.uint8)
+                .view(torch.bfloat16)
+                .view(count, ENGRAM_HEAD_DIM)
+                .to(device)
+            )
+            if target_format == "nvfp4":
+                assert global_scale is not None
+                q_t, s_t = quantize_engram_nvfp4_chunk(chunk, global_scale)
+            else:
+                q_t, s_t = quantize_engram_fp8_chunk(chunk)
+            fw.write(q_t.view(torch.uint8).cpu().numpy().tobytes())
+            fs.write(s_t.view(torch.uint8).cpu().numpy().tobytes())
+            del chunk, q_t, s_t
+
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+
+    return (
+        FileSource(w_path, 0, rows * row_bytes_out),
+        FileSource(s_path, 0, rows * scale_bytes_out),
+        global_scale,
+    )
 
 
 def _build_token_map(lookup: list[int], pad_id: int) -> tuple[list[int], int]:
@@ -122,6 +316,188 @@ class LayerHashSpec:
     global_scale: float | None = None
 
 
+
+
+def resolve_engram_table_sources(
+    manifest,
+    config,
+    *,
+    compressed_vocab: int,
+    seed: int,
+    device: torch.device,
+    engram_quantization: str | None = None,
+    staging_dir: Path | None = None,
+    stage=None,
+) -> tuple[tuple[LayerHashSpec, ...], dict[int, tuple[FileSource, FileSource]], _StagedEngramDirectory | None]:
+    """Validate pre-quantized Engram tables or stream-quantize BF16 tables into owned staged files."""
+    from safetensors import safe_open
+
+    if engram_quantization not in (None, "nvfp4", "fp8"):
+        raise ValueError(
+            f"Hy4-flash engram_quantization must be None, 'nvfp4', or 'fp8', got {engram_quantization!r}"
+        )
+    specs: list[LayerHashSpec] = []
+    sources: dict[int, tuple[FileSource, FileSource]] = {}
+    staged: _StagedEngramDirectory | None = None
+    try:
+        bf16_target = engram_quantization or "nvfp4"
+        bf16_layers = [
+            layer
+            for layer in config.engram_layers
+            if f"model.layers.{layer}.engram_layer.multi_head_embedding.weight" not in manifest.tensors
+            and f"model.layers.{layer}.engram_layer.multi_head_embedding.embedding.weight" in manifest.tensors
+        ]
+        if bf16_layers:
+            staged = _StagedEngramDirectory(staging_dir)
+            per_row = (
+                (ENGRAM_NVFP4_ROW_BYTES + ENGRAM_NVFP4_SCALE_BYTES)
+                if bf16_target == "nvfp4"
+                else (ENGRAM_HEAD_DIM + ENGRAM_FP8_SCALE_BYTES)
+            )
+            needed_bytes = sum(sum(config.engram_head_vocab_sizes[layer]) * per_row for layer in bf16_layers)
+            free_bytes = shutil.disk_usage(staged.path).free
+            if free_bytes < needed_bytes:
+                raise RuntimeError(
+                    f"insufficient staging disk space in {staged.path} for BF16->{bf16_target} Engram tables: "
+                    f"need {needed_bytes / (1 << 30):.2f} GiB, available {free_bytes / (1 << 30):.2f} GiB "
+                    "(pass --cache-dir on a filesystem with sufficient free space)"
+                )
+
+        for index, layer in enumerate(config.engram_layers):
+            primes = config.engram_head_vocab_sizes[layer]
+            offsets = _head_offsets(primes)
+            rows = sum(primes)
+            multipliers = _draw_hash_multipliers(layer + 1, compressed_vocab, seed)
+
+            w_name = f"model.layers.{layer}.engram_layer.multi_head_embedding.weight"
+            s_name = f"model.layers.{layer}.engram_layer.multi_head_embedding.scale"
+            bf16_name = f"model.layers.{layer}.engram_layer.multi_head_embedding.embedding.weight"
+            if w_name in manifest.tensors and s_name in manifest.tensors:
+                w_meta = manifest.tensors[w_name]
+                s_meta = manifest.tensors[s_name]
+                if w_meta.dtype == "F8_E4M3":
+                    if engram_quantization == "nvfp4":
+                        raise ValueError(
+                            f"{w_name}: checkpoint Engram table is already FP8_E4M3_E8M0; "
+                            "omit --engram-quantization or pass --engram-quantization fp8"
+                        )
+                    encoding = "FP8_E4M3_E8M0"
+                    row_bytes = ENGRAM_HEAD_DIM
+                    scale_bytes = ENGRAM_FP8_SCALE_BYTES
+                    scale_block = ENGRAM_FP8_SCALE_BLOCK
+                    global_scale = None
+                    if (
+                        w_meta.shape != (rows, row_bytes)
+                        or s_meta.dtype != "F8_E8M0"
+                        or s_meta.shape != (rows, scale_bytes)
+                    ):
+                        raise ValueError(
+                            f"{w_name}: expected F8_E4M3 ({rows}, {row_bytes}) + "
+                            f"F8_E8M0 ({rows}, {scale_bytes}), got {w_meta.dtype} {w_meta.shape} + "
+                            f"{s_meta.dtype} {s_meta.shape}"
+                        )
+                elif w_meta.dtype == "U8":
+                    if engram_quantization == "fp8":
+                        raise ValueError(
+                            f"{w_name}: checkpoint Engram table is already NVFP4_E4M3_GLOBAL; "
+                            "omit --engram-quantization or pass --engram-quantization nvfp4"
+                        )
+                    encoding = "NVFP4_E4M3_GLOBAL"
+                    row_bytes = ENGRAM_NVFP4_ROW_BYTES
+                    scale_bytes = ENGRAM_NVFP4_SCALE_BYTES
+                    scale_block = ENGRAM_NVFP4_SCALE_BLOCK
+                    if (
+                        w_meta.shape != (rows, row_bytes)
+                        or s_meta.dtype != "F8_E4M3"
+                        or s_meta.shape != (rows, scale_bytes)
+                    ):
+                        raise ValueError(
+                            f"{w_name}: expected U8 ({rows}, {row_bytes}) + "
+                            f"F8_E4M3 ({rows}, {scale_bytes}), got {w_meta.dtype} {w_meta.shape} + "
+                            f"{s_meta.dtype} {s_meta.shape}"
+                        )
+                    gs_name = f"model.layers.{layer}.engram_layer.multi_head_embedding.weight_scale_2"
+                    if gs_name not in manifest.tensors:
+                        raise ValueError(f"{gs_name} missing for NVFP4_E4M3_GLOBAL Engram table")
+                    gs_meta = manifest.tensors[gs_name]
+                    with safe_open(str(manifest.snapshot / gs_meta.shard), framework="pt", device="cpu") as h:
+                        gs_t = h.get_tensor(gs_name)
+                    if gs_t.dtype != torch.float32 or gs_t.numel() != 1:
+                        raise ValueError(
+                            f"{gs_name}: expected FP32 scalar, got {gs_t.dtype} {tuple(gs_t.shape)}"
+                        )
+                    global_scale = float(gs_t.item())
+                    if not (np.isfinite(global_scale) and global_scale > 0.0):
+                        raise ValueError(
+                            f"{gs_name}: global scale must be positive finite, got {global_scale}"
+                        )
+                else:
+                    raise ValueError(
+                        f"{w_name}: unsupported Engram table dtype {w_meta.dtype}; expected F8_E4M3 or U8"
+                    )
+                sources[layer] = (
+                    FileSource(manifest.snapshot / w_meta.shard, w_meta.offset, rows * row_bytes),
+                    FileSource(manifest.snapshot / s_meta.shard, s_meta.offset, rows * scale_bytes),
+                )
+            elif bf16_name in manifest.tensors:
+                assert staged is not None
+                bf16_meta = manifest.tensors[bf16_name]
+                if bf16_meta.dtype != "BF16" or bf16_meta.shape != (rows, ENGRAM_HEAD_DIM):
+                    raise ValueError(
+                        f"{bf16_name}: expected BF16 ({rows}, {ENGRAM_HEAD_DIM}), "
+                        f"got {bf16_meta.dtype} {bf16_meta.shape}"
+                    )
+                if stage is not None:
+                    stage.update(
+                        f"quantizing BF16 layer {layer} ({index + 1}/{len(config.engram_layers)}) -> {bf16_target}"
+                    )
+                w_src, s_src, global_scale = _stream_quantize_bf16_engram_table(
+                    src_path=manifest.snapshot / bf16_meta.shard,
+                    src_offset=bf16_meta.offset,
+                    rows=rows,
+                    layer=layer,
+                    target_format=bf16_target,
+                    device=device,
+                    out_dir=staged.path,
+                )
+                if bf16_target == "nvfp4":
+                    encoding = "NVFP4_E4M3_GLOBAL"
+                    row_bytes = ENGRAM_NVFP4_ROW_BYTES
+                    scale_bytes = ENGRAM_NVFP4_SCALE_BYTES
+                    scale_block = ENGRAM_NVFP4_SCALE_BLOCK
+                else:
+                    encoding = "FP8_E4M3_E8M0"
+                    row_bytes = ENGRAM_HEAD_DIM
+                    scale_bytes = ENGRAM_FP8_SCALE_BYTES
+                    scale_block = ENGRAM_FP8_SCALE_BLOCK
+                sources[layer] = (w_src, s_src)
+            else:
+                raise ValueError(
+                    f"{w_name} / {s_name} (and BF16 {bf16_name}) missing; expected Engram tables in "
+                    "FP8_E4M3_E8M0, NVFP4_E4M3_GLOBAL, or BF16"
+                )
+
+            specs.append(
+                LayerHashSpec(
+                    layer,
+                    rows,
+                    primes,
+                    offsets,
+                    multipliers,
+                    encoding=encoding,
+                    row_bytes=row_bytes,
+                    scale_bytes=scale_bytes,
+                    scale_block=scale_block,
+                    global_scale=global_scale,
+                )
+            )
+        return tuple(specs), sources, staged
+    except BaseException:
+        if staged is not None:
+            staged.close()
+        raise
+
+
 @dataclass(frozen=True)
 class Tables:
     """Host-backed FP8_E4M3_E8M0 or NVFP4_E4M3_GLOBAL Engram tables and device delivery buffers."""
@@ -136,11 +512,22 @@ class Tables:
     sequence: torch.Tensor
     timings: ReadinessTimings
     readiness_runtime: object = None
+    staged_dir: _StagedEngramDirectory | None = None
+
+    def close(self) -> None:
+        if self.staged_dir is not None:
+            self.staged_dir.close()
 
     @classmethod
     def prepare(cls, manifest, config, *, tokens: int, device: torch.device, sequence: torch.Tensor,
                 frame: torch.Tensor, host_allocator, progress=None,
-                extra_readiness_intervals: int = 0) -> Tables:
+                extra_readiness_intervals: int = 0,
+                engram_quantization: str | None = None,
+                staging_dir: Path | None = None) -> Tables:
+        if engram_quantization not in (None, "nvfp4", "fp8"):
+            raise ValueError(
+                f"Hy4-flash engram_quantization must be None, 'nvfp4', or 'fp8', got {engram_quantization!r}"
+            )
         from safetensors import safe_open
 
         text = config.text
@@ -159,115 +546,57 @@ class Tables:
             raise ValueError(f"{lt_name}: lookup_table length {len(lookup)} exceeds vocabulary {VOCABULARY}")
         token_map, compressed_vocab = _build_token_map(lookup, pad_id)
 
-        specs = []
-        sources: dict[int, tuple[FileSource, FileSource]] = {}
         inputs: dict[int, EngramInputs] = {}
         mailboxes: dict[int, object] = {}
         timings = ReadinessTimings.allocate(frame, len(config.engram_layers) + extra_readiness_intervals)
-
-        with phase(progress, "Prepare Engram tables") as stage:
-            encodings_seen: set[str] = set()
-            for index, layer in enumerate(config.engram_layers):
-                primes = config.engram_head_vocab_sizes[layer]
-                offsets = _head_offsets(primes)
-                rows = sum(primes)
-                multipliers = _draw_hash_multipliers(layer + 1, compressed_vocab, seed)
-
-                w_name = f"model.layers.{layer}.engram_layer.multi_head_embedding.weight"
-                s_name = f"model.layers.{layer}.engram_layer.multi_head_embedding.scale"
-                if w_name not in manifest.tensors or s_name not in manifest.tensors:
-                    raise ValueError(
-                        f"{w_name} / {s_name} missing; expected pre-quantized Engram tables in "
-                        "FP8_E4M3_E8M0 (F8_E4M3 weight + F8_E8M0 scale) or "
-                        "NVFP4_E4M3_GLOBAL (U8 packed weight + F8_E4M3 scale + F32 weight_scale_2)"
+        staged: _StagedEngramDirectory | None = None
+        try:
+            with phase(progress, "Prepare Engram tables") as stage:
+                specs, sources, staged = resolve_engram_table_sources(
+                    manifest,
+                    config,
+                    compressed_vocab=compressed_vocab,
+                    seed=seed,
+                    device=device,
+                    engram_quantization=engram_quantization,
+                    staging_dir=staging_dir,
+                    stage=stage,
+                )
+                for index, spec in enumerate(specs):
+                    inputs[spec.layer] = EngramInputs.allocate(
+                        tokens,
+                        device,
+                        timings=timings,
+                        interval=index,
+                        heads=ENGRAM_HEADS,
+                        row_bytes=spec.row_bytes,
+                        scale_bytes=spec.scale_bytes,
+                        canonical_heads=ENGRAM_HEADS,
                     )
-                w_meta = manifest.tensors[w_name]
-                s_meta = manifest.tensors[s_name]
-                if w_meta.dtype == "F8_E4M3":
-                    encoding = "FP8_E4M3_E8M0"
-                    row_bytes = ENGRAM_HEAD_DIM
-                    scale_bytes = ENGRAM_FP8_SCALE_BYTES
-                    scale_block = ENGRAM_FP8_SCALE_BLOCK
-                    global_scale = None
-                    if w_meta.shape != (rows, row_bytes) or s_meta.dtype != "F8_E8M0" or s_meta.shape != (rows, scale_bytes):
-                        raise ValueError(
-                            f"{w_name}: expected F8_E4M3 ({rows}, {row_bytes}) + F8_E8M0 ({rows}, {scale_bytes}), "
-                            f"got {w_meta.dtype} {w_meta.shape} + {s_meta.dtype} {s_meta.shape}"
-                        )
-                elif w_meta.dtype == "U8":
-                    encoding = "NVFP4_E4M3_GLOBAL"
-                    row_bytes = ENGRAM_NVFP4_ROW_BYTES
-                    scale_bytes = ENGRAM_NVFP4_SCALE_BYTES
-                    scale_block = ENGRAM_NVFP4_SCALE_BLOCK
-                    if w_meta.shape != (rows, row_bytes) or s_meta.dtype != "F8_E4M3" or s_meta.shape != (rows, scale_bytes):
-                        raise ValueError(
-                            f"{w_name}: expected U8 ({rows}, {row_bytes}) + F8_E4M3 ({rows}, {scale_bytes}), "
-                            f"got {w_meta.dtype} {w_meta.shape} + {s_meta.dtype} {s_meta.shape}"
-                        )
-                    gs_name = f"model.layers.{layer}.engram_layer.multi_head_embedding.weight_scale_2"
-                    if gs_name not in manifest.tensors:
-                        raise ValueError(f"{gs_name} missing for NVFP4_E4M3_GLOBAL Engram table")
-                    gs_meta = manifest.tensors[gs_name]
-                    with safe_open(str(manifest.snapshot / gs_meta.shard), framework="pt", device="cpu") as h:
-                        gs_t = h.get_tensor(gs_name)
-                    if gs_t.dtype != torch.float32 or gs_t.numel() != 1:
-                        raise ValueError(f"{gs_name}: expected FP32 scalar, got {gs_t.dtype} {tuple(gs_t.shape)}")
-                    global_scale = float(gs_t.item())
-                    if not (np.isfinite(global_scale) and global_scale > 0.0):
-                        raise ValueError(f"{gs_name}: global scale must be positive finite, got {global_scale}")
-                else:
-                    raise ValueError(
-                        f"{w_name}: unsupported Engram table dtype {w_meta.dtype}; expected F8_E4M3 or U8"
+                    mailboxes[spec.layer] = host_allocator(
+                        f"engram_{spec.layer}_requests", (tokens * ENGRAM_HEADS + 1,), torch.int64
                     )
+                    mailboxes[spec.layer].host_view.zero_()
+                total_gib = sum(src.nbytes for pair in sources.values() for src in pair) / (1 << 30)
+                enc_label = "/".join(sorted({spec.encoding for spec in specs}))
+                stage.update(f"{total_gib:.2f} GiB across {len(specs)} {enc_label} tables")
 
-                encodings_seen.add(encoding)
-                specs.append(
-                    LayerHashSpec(
-                        layer,
-                        rows,
-                        primes,
-                        offsets,
-                        multipliers,
-                        encoding=encoding,
-                        row_bytes=row_bytes,
-                        scale_bytes=scale_bytes,
-                        scale_block=scale_block,
-                        global_scale=global_scale,
-                    )
-                )
-                sources[layer] = (
-                    FileSource(manifest.snapshot / w_meta.shard, w_meta.offset, rows * row_bytes),
-                    FileSource(manifest.snapshot / s_meta.shard, s_meta.offset, rows * scale_bytes),
-                )
-                inputs[layer] = EngramInputs.allocate(
-                    tokens,
-                    device,
-                    timings=timings,
-                    interval=index,
-                    heads=ENGRAM_HEADS,
-                    row_bytes=row_bytes,
-                    scale_bytes=scale_bytes,
-                    canonical_heads=ENGRAM_HEADS,
-                )
-                mailboxes[layer] = host_allocator(
-                    f"engram_{layer}_requests", (tokens * ENGRAM_HEADS + 1,), torch.int64
-                )
-                mailboxes[layer].host_view.zero_()
-            total_gib = sum(src.nbytes for pair in sources.values() for src in pair) / (1 << 30)
-            enc_label = "/".join(sorted(encodings_seen))
-            stage.update(f"{total_gib:.2f} GiB across {len(specs)} {enc_label} tables")
-
-        return cls(
-            specs=tuple(specs),
-            token_map=tuple(token_map),
-            pad_token_id=pad_id,
-            compressed_vocabulary=compressed_vocab,
-            sources=sources,
-            inputs=inputs,
-            mailboxes=mailboxes,
-            sequence=sequence,
-            timings=timings,
-        )
+            return cls(
+                specs=specs,
+                token_map=tuple(token_map),
+                pad_token_id=pad_id,
+                compressed_vocabulary=compressed_vocab,
+                sources=sources,
+                inputs=inputs,
+                mailboxes=mailboxes,
+                sequence=sequence,
+                timings=timings,
+                staged_dir=staged,
+            )
+        except BaseException:
+            if staged is not None:
+                staged.close()
+            raise
 
     @cached_property
     def device_token_map(self) -> torch.Tensor:
