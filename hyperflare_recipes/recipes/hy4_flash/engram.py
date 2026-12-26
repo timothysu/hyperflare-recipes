@@ -20,6 +20,7 @@ import re
 import shutil
 import tempfile
 import time
+import weakref
 
 import numpy as np
 import torch
@@ -185,21 +186,25 @@ def _resolve_staging_root(
 
 
 class _StagedEngramDirectory:
-    """Owned temporary directory storing stream-quantized BF16 Engram planes until model close."""
+    """Owned temporary directory storing stream-quantized BF16 Engram planes until assembly finishes."""
 
     def __init__(self, staging_dir: Path | None = None):
         base = None
         if staging_dir is not None:
             base = Path(staging_dir)
             base.mkdir(parents=True, exist_ok=True)
-        self._tempdir = tempfile.TemporaryDirectory(prefix="hy4-engram-", dir=base)
-        self.path = Path(self._tempdir.name)
-        self._closed = False
+        self.path = Path(tempfile.mkdtemp(prefix="hy4-engram-", dir=base))
+        self._finalizer = weakref.finalize(self, shutil.rmtree, self.path, True)
+        self.retained_for_export = False
 
-    def close(self) -> None:
-        if not self._closed:
-            self._closed = True
-            self._tempdir.cleanup()
+    def retain_for_export(self) -> None:
+        """Keep staged plane files past PreparedModel.close() until core payload assembly completes."""
+        self.retained_for_export = True
+
+    def close(self, *, force: bool = False) -> None:
+        if self.retained_for_export and not force:
+            return
+        self._finalizer()
 
 
 def _quantize_e2m1_rtne(x: torch.Tensor, pos_grid: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -693,9 +698,16 @@ class Tables:
     readiness_runtime: object = None
     staged_dir: _StagedEngramDirectory | None = None
 
-    def close(self) -> None:
+    def close(self, *, release_staged: bool | None = None) -> None:
+        # Release CUDA and pinned-host buffer references during Release preparation resources.
+        self.inputs.clear()
+        self.mailboxes.clear()
+        object.__setattr__(self, "sequence", None)
+        object.__setattr__(self, "timings", None)
+        object.__setattr__(self, "readiness_runtime", None)
+        self.__dict__.pop("device_token_map", None)
         if self.staged_dir is not None:
-            self.staged_dir.close()
+            self.staged_dir.close(force=bool(release_staged))
 
     @staticmethod
     def load_token_map(manifest, config) -> tuple[tuple[int, ...], int, int]:
@@ -841,6 +853,8 @@ class Tables:
 
     def export_metadata(self) -> dict:
         """Runtime-core protobuf metadata describing the 4 FP8_E4M3_E8M0 or NVFP4_E4M3_GLOBAL Engram tables."""
+        if self.staged_dir is not None:
+            self.staged_dir.retain_for_export()
         tables = []
         orders = [order for order in range(2, ENGRAM_MAX_NGRAM + 1) for _ in range(ENGRAM_HEADS_PER_NGRAM)]
         for spec in self.specs:
