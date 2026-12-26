@@ -1722,16 +1722,31 @@ def test_bf16_engram_stream_quantization_nvfp4_fp8_and_cleanup(tmp_path):
         pad_token_id=2,
         compressed_vocabulary=16,
         sources=sources_nvfp4,
-        inputs={},
-        mailboxes={},
+        inputs={1: object()},
+        mailboxes={1: object()},
         sequence=torch.zeros(1, dtype=torch.int64),
-        timings=None,
+        timings=object(),
         staged_dir=staged_nvfp4,
     )
     meta = tables_view.export_metadata()
     assert len(meta["tables"]) == 4
     assert all(t["encoding"] == "NVFP4_E4M3_GLOBAL" for t in meta["tables"])
+    # export_core() calls prepared.close() during "Release preparation resources" before combine()
+    # reads the exported Engram plane paths in "Assemble core payloads": runtime buffers must drop,
+    # while staged plane files remain readable until core_data is dropped or forcibly closed.
     tables_view.close()
+    assert tables_view.inputs == {}
+    assert tables_view.mailboxes == {}
+    assert tables_view.sequence is None
+    assert tables_view.timings is None
+    assert staged_path.is_dir()
+    for entry in meta["tables"]:
+        for key in ("weights", "scales"):
+            seg = entry[key][0]
+            assert Path(seg["path"]).is_file()
+            assert Path(seg["path"]).stat().st_size == seg["nbytes"]
+    # Explicit forced release cleans up immediately.
+    tables_view.close(release_staged=True)
     assert not staged_path.exists()
 
     # 2. Explicit fp8 -> FP8_E4M3_E8M0
@@ -1967,3 +1982,79 @@ def test_bf16_engram_multichunk_streaming_and_token_map(tmp_path):
     assert pad_id == 2
     assert token_map[:6] == (0, 1, 2, 1, 3, 2)
     assert compressed_vocab == 4
+
+
+def test_engram_staged_dir_survives_export_close_and_cleans_on_drop(tmp_path):
+    import gc
+    import warnings
+    from hyperflare_recipes.recipes.hy4_flash.engram import (
+        ENGRAM_NVFP4_ROW_BYTES,
+        ENGRAM_NVFP4_SCALE_BLOCK,
+        ENGRAM_NVFP4_SCALE_BYTES,
+        FileSource,
+        LayerHashSpec,
+        Tables,
+        _StagedEngramDirectory,
+    )
+
+    # 1. Non-exported Tables (debug-serve / failed prepare_rank) deletes staged_dir immediately on close().
+    staged_debug = _StagedEngramDirectory(tmp_path)
+    debug_path = staged_debug.path
+    (debug_path / "engram_layer_1_weights.bin").write_bytes(b"abcd")
+    t_debug = Tables(
+        specs=(),
+        token_map=(0,),
+        pad_token_id=0,
+        compressed_vocabulary=1,
+        sources={},
+        inputs={1: object()},
+        mailboxes={1: object()},
+        sequence=torch.zeros(1, dtype=torch.int64),
+        timings=None,
+        staged_dir=staged_debug,
+    )
+    t_debug.close()
+    assert not debug_path.exists()
+
+    # 2. Exported Tables retains staged_dir across close() for combine(), then cleans up silently on drop.
+    staged_export = _StagedEngramDirectory(tmp_path)
+    export_path = staged_export.path
+    w_file = export_path / "engram_layer_1_weights.bin"
+    s_file = export_path / "engram_layer_1_scales.bin"
+    w_file.write_bytes(b"w" * ENGRAM_NVFP4_ROW_BYTES)
+    s_file.write_bytes(b"s" * ENGRAM_NVFP4_SCALE_BYTES)
+    spec = LayerHashSpec(
+        layer=1,
+        rows=1,
+        primes=(1,) * 16,
+        offsets=(0,) * 16,
+        multipliers=(1,) * 48,
+        encoding="NVFP4_E4M3_GLOBAL",
+        row_bytes=ENGRAM_NVFP4_ROW_BYTES,
+        scale_bytes=ENGRAM_NVFP4_SCALE_BYTES,
+        scale_block=ENGRAM_NVFP4_SCALE_BLOCK,
+        global_scale=1.0,
+    )
+    t_export = Tables(
+        specs=(spec,),
+        token_map=(0,),
+        pad_token_id=0,
+        compressed_vocabulary=1,
+        sources={1: (FileSource(w_file, 0, ENGRAM_NVFP4_ROW_BYTES), FileSource(s_file, 0, ENGRAM_NVFP4_SCALE_BYTES))},
+        inputs={1: object()},
+        mailboxes={1: object()},
+        sequence=torch.zeros(1, dtype=torch.int64),
+        timings=object(),
+        staged_dir=staged_export,
+    )
+    meta = t_export.export_metadata()
+    t_export.close()
+    assert export_path.is_dir()
+    assert Path(meta["tables"][0]["weights"][0]["path"]).read_bytes() == b"w" * ENGRAM_NVFP4_ROW_BYTES
+    assert Path(meta["tables"][0]["scales"][0]["path"]).read_bytes() == b"s" * ENGRAM_NVFP4_SCALE_BYTES
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        del staged_export, t_export
+        gc.collect()
+    assert not export_path.exists()
+    assert not [w for w in caught if issubclass(w.category, ResourceWarning)]
