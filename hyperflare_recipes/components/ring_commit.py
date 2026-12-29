@@ -23,10 +23,10 @@ def _commit(Staged, Backing, Offsets, Rows, Starts, Lengths, ROW_STRIDE: tl.cons
     byte = tl.arange(0, BLOCK)
     live = (token < length) & (row > 0) & (byte < RECORD)
     value = tl.load(Staged + region * REGION_STRIDE + request * STAGED_STRIDE
-                    + (WINDOW + token) * RECORD + byte, live, other=0)
+                    + (WINDOW + token) * RECORD + byte, live, other=0, eviction_policy="evict_first")
     offset = tl.load(Offsets + region)
     tl.store(Backing + row * ROW_STRIDE + offset + ((start + token) % WINDOW) * RECORD + byte,
-             value, live)
+             value, live, eviction_policy="evict_first")
 
 
 class PreparedRingCommit:

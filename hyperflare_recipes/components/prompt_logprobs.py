@@ -211,7 +211,8 @@ class _FunctionalPromptReduction:
 
 class PreparedPromptScoring:
     def __init__(self, source, weight, outputs, frame, *, vocabulary, valid_vocabulary=None, rank=0,
-                 runtime=None, session, coordinator=None, name, logits_dtype=torch.bfloat16, workspace=None):
+                 runtime=None, session, coordinator=None, name, logits_dtype=torch.bfloat16, workspace=None,
+                 activation_mode="auto"):
         local = weight.shape[0] if isinstance(weight, torch.Tensor) else weight.out_features
         def zeros(shape, dtype):
             return torch.zeros(shape, dtype=dtype, device=source.device)
@@ -220,18 +221,21 @@ class PreparedPromptScoring:
         logits = zeros((rows, local), logits_dtype)
         self.offset = persistent_copy(torch.tensor([rank * local], dtype=torch.int32, device=source.device))
         from b12x.gemm.blockscaled import NVFP4LinearWeight
+        from .bf12_csr import BF12CSRProjection, is_bf12_csr_weight
         from .tensor_fp8 import TensorFP8Projection, TensorFP8Weight
 
         self.parts = []
         if isinstance(weight, torch.Tensor):
             projection_type, options = UnquantizedProjection, {}
+        elif is_bf12_csr_weight(weight):
+            projection_type, options = BF12CSRProjection, {}
         elif isinstance(weight, TensorFP8Weight):
             projection_type, options = TensorFP8Projection, {}
         else:
             mode = (
                 "a16"
-                if isinstance(weight, NVFP4LinearWeight) and weight.activation_global_scale is None
-                else "auto"
+                if activation_mode == "auto" and isinstance(weight, NVFP4LinearWeight) and weight.activation_global_scale is None
+                else activation_mode
             )
             projection_type, options = QuantizedProjection, dict(activation_mode=mode, workspace=workspace)
         for start in range(0, source.shape[0], rows):
@@ -302,11 +306,11 @@ class PromptScoring:
         return storage_ranges(self.outputs.buffers())
 
     def prepare(self, source, weight, *, vocabulary, valid_vocabulary=None, session, coordinator, name,
-                logits_dtype=torch.bfloat16, workspace=None):
+                logits_dtype=torch.bfloat16, workspace=None, activation_mode="auto"):
         operation = PreparedPromptScoring(source, weight, self.outputs, self.frame, vocabulary=vocabulary,
             valid_vocabulary=valid_vocabulary,
             rank=self.rank, runtime=self.runtime, session=session, coordinator=coordinator,
-            name=name, logits_dtype=logits_dtype, workspace=workspace)
+            name=name, logits_dtype=logits_dtype, workspace=workspace, activation_mode=activation_mode)
         return operation.functional(session=session)
 
 
